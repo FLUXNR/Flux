@@ -1,0 +1,6 @@
+.build/
+.swiftpm/
+Flux.app/
+*.zip
+.DS_Store
+xcuserdata/
