@@ -9,5 +9,8 @@ mkdir -p Flux.app/Contents/MacOS Flux.app/Contents/Resources
 cp "$BIN" Flux.app/Contents/MacOS/Flux
 cp Sources/Flux/Info.plist Flux.app/Contents/Info.plist
 cp Resources/AppIcon.icns Flux.app/Contents/Resources/AppIcon.icns
+if [ -n "${FLUX_VERSION:-}" ]; then
+  /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString $FLUX_VERSION" Flux.app/Contents/Info.plist
+fi
 codesign --force --sign - Flux.app
 echo "Built $PWD/Flux.app"
