@@ -3,9 +3,9 @@ import AVFoundation
 import VideoToolbox
 import CoreMedia
 
-/// Instant replay: continuously encodes what Flux shows (generated frames included) into a hardware HEVC
-/// ring covering the last `seconds`, plus the game audio (kept as LPCM, encoded to AAC only when saving).
-/// `save` writes the ring to ~/Movies/Flux without touching capture. All work runs on private queues.
+/// Instant replay: continuously encodes the frames it is given into a hardware HEVC ring covering the last `seconds`,
+/// plus the game audio (kept as LPCM, encoded to AAC only when saving). `save` writes the ring to ~/Movies/Flux without
+/// touching capture. All work runs on private queues.
 final class ReplayBuffer {
     // MARK: Public settings
     var enabled = false {
@@ -23,6 +23,7 @@ final class ReplayBuffer {
     private var retryAfter: CFAbsoluteTime = 0                    // encoder-create back-off
     private var forceKeyFrame = false
     private var saving = false
+    private var loggedFirst = false
     /// Approximate ring size for the stats line (written on q, read from anywhere).
     private(set) var ringBytes = 0
     private(set) var ringSeconds: Double = 0
@@ -51,8 +52,9 @@ final class ReplayBuffer {
         guard enabled else { return }
         q.async {
             guard self.enabled, pts.isNumeric else { return }
-            // Timeline jumped back by more than a second (new capture clock after a device reconnect / session
-            // restart): without this every later frame looked "out of order" and the ring silently froze.
+            if !self.loggedFirst { self.loggedFirst = true; vlog("replay: first frame \(CVPixelBufferGetWidth(pb))x\(CVPixelBufferGetHeight(pb)) fmt \(CVPixelBufferGetPixelFormatType(pb))") }
+            // The timeline jumped back by more than a second (new capture clock after a reconnect or session restart). Start a
+            // fresh ring, or every later frame would look out of order.
             if self.lastIn.isValid && CMTimeSubtract(self.lastIn, pts).seconds > 1.0 {
                 vlog("replay: timeline jumped back \(String(format: "%.1f", CMTimeSubtract(self.lastIn, pts).seconds)) s — starting a fresh ring")
                 self.teardown()
@@ -66,8 +68,7 @@ final class ReplayBuffer {
             }
             guard self.session != nil else { return }
             let gen = self.generation
-            // GPU copy (blit, or 10→8-bit for the picture pass's x420 frames) into our own 420v pool: no CPU pixel work
-            // and no wait — the encode happens when the GPU signals completion.
+            // GPU copy into our own 420v pool, without waiting: the encode happens when the GPU signals completion.
             if let c = self.copier, c.copy(pb, done: { [weak self] frame in
                 guard let self else { return }
                 self.q.async {
@@ -366,8 +367,8 @@ final class ReplayBuffer {
         }
         pump(vIn, video, "video")
         if let aIn { pump(aIn, audioEntries, "audio") }
-        // A writer that fails mid-way stops asking for data, so an unbounded wait here hung the save queue for good
-        // (every later save queued behind it, each pinning a ring snapshot). Bound both waits.
+        // A writer that fails midway stops asking for data. Bound both waits, so it can't hang the save queue while pinning a
+        // snapshot of the ring.
         if group.wait(timeout: .now() + 90) == .timedOut {
             vlog("replay: writer stalled (status \(w.status.rawValue) \(w.error?.localizedDescription ?? "")) — cancelling")
             if w.status == .writing { w.cancelWriting() }

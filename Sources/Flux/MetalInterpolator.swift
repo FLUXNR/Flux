@@ -2,34 +2,15 @@ import Foundation
 import Metal
 import CoreVideo
 
-// ─────────────────────────────────────────────────────────────────────────────────────────────────────────────
-// ENGINE v4 (default)
-//  • Flow is computed ONCE per input frame, not once per output phase: backward flow F_b (anchored at the newest
-//    frame) and, for interpolation, forward flow F_f (anchored at the older frame), over a 4-level pyramid built
-//    in a single fused pass. Both directions are searched concurrently level by level (better GPU occupancy on
-//    the small coarse levels).
-//  • Search per level: stage 1 picks the best of {bilinear coarse vector, the 4 nearest coarse vectors (edge-aware,
-//    FSR 3 style), zero, last frame's flow, camera motion}; stage 2 refines ±R around it with the fixed patch held
-//    in registers; level 0 gets a free sub-pixel V-fit. Ambiguity rejection for repeating textures is kept.
-//    3×3 vector median (FSR 3 flow filter) after every level.
-//  • Per phase a cheap half-res "resolve" pass decides, per pixel, which motion lands there at time t (fixed
-//    points of F_b and F_f + camera motion) and which frame(s) actually see it (forward/backward consistency):
-//    disoccluded areas are taken from the one frame that sees them instead of ghost-blending or falling back to a
-//    frozen patch (the halo around the character / cars). Then luma + chroma render from that field.
-//  • Scene cuts: FSR 3-style 3×3 regional luma-histogram divergence + the v3 motion-compensated test → real frame.
-//  • Self-check: shader tiers v4 → v3 (previous optimized engine, unchanged) → v1; every compile / makeFunction
-//    failure is logged with the full compiler output via vlog.
-// The v3 notes below still describe the v3/v1 fallback path.
+// GPU frame generation.
 //
-// v3 PERFORMANCE NOTES (optimized for Apple-silicon GPUs; tuned with an M1 Pro 16-core GPU in mind)
-//  • Concurrent compute encoders with explicit texture barriers instead of ~8 serial encoders per frame.
-//  • Search: half-precision sampling; compile-time patch size (template); fixed-side patch in registers for
-//    t = 0/1; per-row early exit once a candidate can no longer beat the best one.
-//  • Coarsest level: threadgroup-memory tiled search.
-//  • Median: component-wise median-of-9 sorting network.
-//  • Confidence neighbourhood minimum ("erode") computed once at half res.
-//  • Command buffers with unretained references (everything stays alive until the synchronous wait).
-// ─────────────────────────────────────────────────────────────────────────────────────────────────────────────
+// Motion is estimated once per input frame, coarse to fine over a 4-level luma pyramid: backward flow (anchored at the
+// newest frame) and, for interpolation, forward flow (anchored at the older one). For each output frame a half-res
+// "resolve" pass picks the motion that lands on every pixel and which real frame can see it, so areas uncovered by a
+// moving object come from the one frame that shows them. Luma and chroma are then rendered from that field.
+// Scene cuts are detected with regional luma histograms, and the real frame is shown instead.
+//
+// There are three shader sets, tried in order: v4, then v3 and v1 as simpler fallbacks. Compile errors are logged.
 
 /// Picture settings applied in the final GPU pass (deband + levels + saturation), producing 10-bit output.
 struct PostSettings {
@@ -41,13 +22,10 @@ struct PostSettings {
     var active: Bool { deband || abs(black - 16.0 / 255.0) > 0.002 || abs(white - 235.0 / 255.0) > 0.002 || contrast != 1 || saturation != 1 }
 }
 
-/// Fast GPU frame generation (no ML): hierarchical symmetric block-matching optical flow, then either
-///  • interpolation: blend prev(x - t·v) and cur(x + (1-t)·v) for t in (0,1), occlusion-aware, or
-///  • extrapolation ("low lag"): predict ahead of the newest frame from flow anchored at the newest frame,
-///    with the prediction shortened where the motion isn't trustworthy.
-/// `highPerformance` ("max mode", plugged in) adds a 1/16 pyramid level, wider coarse search, 5×5 fine patches,
-/// quarter-pixel refinement, an extra smoothing pass and a forward/backward consistency check that drives
-/// occlusion handling. Everything for one input frame is one GPU submission.
+/// Fast GPU frame generation (no ML): block-matching optical flow, then either
+///  • interpolation: an occlusion-aware blend of prev(x - t·v) and cur(x + (1-t)·v) for t in (0,1), or
+///  • extrapolation ("low lag"): a prediction ahead of the newest frame, shortened where the motion isn't trustworthy.
+/// `highPerformance` is a heavier search for when the Mac is plugged in.
 final class MetalInterpolator {
     private let device: MTLDevice
     private let queue: MTLCommandQueue
@@ -63,12 +41,12 @@ final class MetalInterpolator {
     private var psConsist: MTLComputePipelineState!
     private var psSearchTop: MTLComputePipelineState?      // tiled coarsest-level search (optimized shaders only)
     private var psErode: MTLComputePipelineState?          // confidence neighbourhood minimum (optimized shaders only)
-    private var psGlobal: MTLComputePipelineState?         // v3: robust camera-motion estimate (optimized shaders only)
-    private var psSceneCut: MTLComputePipelineState?       // v3: scene-cut / flash detector (optimized shaders only)
-    private var psPrior: MTLComputePipelineState?          // v3: temporal-prior update (optimized shaders only)
-    private var optimized = false                          // v3/v1 path: true = v3 ("optimized") kernels
+    private var psGlobal: MTLComputePipelineState?         // robust camera-motion estimate (v3)
+    private var psSceneCut: MTLComputePipelineState?       // scene-cut / flash detector (v3)
+    private var psPrior: MTLComputePipelineState?          // temporal-prior update (v3)
+    private var optimized = false                          // which fallback is active: true = v3, false = v1
 
-    // v4 engine ------------------------------------------------------------------------------------------------
+    // v4 engine
     private enum Tier: String { case v4, v3, v1 }
     private var tier: Tier = .v1
     private var p4Pyr: MTLComputePipelineState?            // fused 4-level pyramid (optional)
@@ -165,24 +143,23 @@ final class MetalInterpolator {
         set { lock.lock(); _strictness = newValue; lock.unlock() }
     }
 
-    /// v4: true when the last generate() detected a scene cut / flash / menu switch. The generated frames of that
-    /// call already show the real frame (prev for t < 0.5, cur otherwise); a pipeline may additionally choose to
-    /// skip showing them. Always false on the v3/v1 shaders.
+    /// True when the last generate() detected a scene cut or flash. The frames from that call already show the real
+    /// frame. Always false on the v3/v1 shaders.
     var lastSceneCut: Bool { lock.lock(); defer { lock.unlock() }; return _lastSceneCut }
-    /// v4: histogram divergence of the last pair (0 = same picture … 1 = unrelated); cut when > sceneCutThreshold.
+    /// Histogram divergence of the last pair (0 = same picture … 1 = unrelated). v4 only.
     var lastSceneChange: Float { lock.lock(); defer { lock.unlock() }; return _lastSceneChange }
-    /// v4: histogram scene-cut threshold (FSR 3 uses 0.45). Lower = more cuts detected.
+    /// Histogram scene-cut threshold (FSR 3 uses 0.45). Lower = more cuts detected. v4 only.
     var sceneCutThreshold: Float {
         get { lock.lock(); defer { lock.unlock() }; return _sceneCutThreshold }
         set { lock.lock(); _sceneCutThreshold = newValue; lock.unlock() }
     }
-    /// v4: reuse last frame's flow as a search candidate (faster pan convergence, less flicker).
+    /// Reuse last frame's flow as a search candidate (faster pan convergence, less flicker). v4 only.
     var temporalReuse: Bool {
         get { lock.lock(); defer { lock.unlock() }; return _temporalReuse }
         set { lock.lock(); _temporalReuse = newValue; lock.unlock() }
     }
-    /// v4: motion (half-res px per input frame, divided by strictness) above which generated frames fade to the
-    /// real frame instead of warping. v3 used a fixed 56.
+    /// Motion (half-res px per input frame, divided by strictness) above which generated frames fade to the real frame
+    /// instead of warping. v4 only.
     var speedLimit: Float {
         get { lock.lock(); defer { lock.unlock() }; return _speedLimit }
         set { lock.lock(); _speedLimit = max(8, newValue); lock.unlock() }
@@ -194,7 +171,7 @@ final class MetalInterpolator {
         guard let dev = MTLCreateSystemDefaultDevice(), let q = dev.makeCommandQueue(maxCommandBufferCount: 16),
               let pq = dev.makeCommandQueue(maxCommandBufferCount: 16) else { return nil }
         device = dev; queue = q; postQueue = pq
-        // Tiered self-check: v4 → v3 (previous optimized shaders) → v1. Every failure logs the compiler output.
+        // Try the shader sets in order. Every failure logs the compiler output.
         if buildV4(Self.shaderSourceV4) {
             tier = .v4
         } else if buildPipelines(Self.shaderSource, optimized: true) {
@@ -302,8 +279,8 @@ final class MetalInterpolator {
         var enc = makeEncoder(cb)
         encodePyramids(enc, prevY: buildPrev ? prevY : nil, prevPyr, curY: curY, curPyr)   // ends with a barrier
 
-        // v3: the temporal prior only applies when this pair continues the last one (prev == last cur) and the
-        // flow anchor matches; the GPU additionally zeroes it after a scene cut.
+        // The temporal prior only applies when this pair continues the last one (prev == last cur) and the flow anchor
+        // matches. The GPU also zeroes it after a scene cut.
         let temporalOK = optimized && psPrior != nil && priorValid && !buildPrev
 
         var hud: MTLTexture = _hudMask ?? zeroR!
@@ -336,8 +313,8 @@ final class MetalInterpolator {
             raw.append(out)
         }
 
-        // v3: store this frame's final flow as next frame's temporal prior (zeroed on a scene cut). Runs after all
-        // renders (which read the old prior) and concurrently with the picture pass.
+        // Store this frame's final flow as the next frame's temporal prior (zeroed on a scene cut). Runs after all renders,
+        // which read the old prior, and concurrently with the picture pass.
         var updatedPrior = false
         if let pp = psPrior, let pt = priorTex, let ct = cutTex, flowDoneFor >= 0 {
             barrier(enc)
@@ -443,10 +420,10 @@ final class MetalInterpolator {
     private struct SearchParams {
         var t: Float; var radius: Int32; var lambda: Float; var hasInit: Int32
         var patch: Int32; var step: Float; var zeroCand: Int32
-        // v3 (appended so the v1 shaders, which only read the prefix, keep working)
+        // Only read by the v3 shaders; v1 reads the fields above.
         var priorW: Float = 0; var hasPrior: Int32 = 0; var gScale: Float = 1; var hasGlobal: Int32 = 0; var pad: Int32 = 0
     }
-    /// `usePrior` sits where v1 had `pad` (same layout); the v1 shaders ignore it.
+    /// The v1 shaders ignore `usePrior`.
     private struct RenderParams { var t: Float; var extrap: Int32; var maxShift: Float; var usePrior: Int32 }
     private struct ConsistParams { var t: Float; var extrap: Int32 }
     private struct ConfParams { var t: Float; var strict: Float }
@@ -532,8 +509,8 @@ final class MetalInterpolator {
             let lambda: Float = lvl == top ? 0.004 : (lvl == 0 ? (hp ? 0.007 : 0.0025) : 0.006)   // 5x5 patch sums ~25/9 larger
             var sp = SearchParams(t: t, radius: radius, lambda: lambda, hasInit: lvl == top ? 0 : 1,
                                   patch: patch, step: 1, zeroCand: 1)
-            // v3 extra candidates: camera motion (every level; the coarsest uses last frame's estimate) and the
-            // temporal prior (fine levels only), plus a mild pull toward the prior.
+            // Extra candidates: camera motion (every level; the coarsest uses last frame's estimate) and the temporal prior
+            // (fine levels only), plus a mild pull toward the prior.
             if optimized {
                 sp.gScale = Float(flows[lvl].width) / half0
                 sp.hasGlobal = (psGlobal != nil && (lvl != top || globalValid)) ? 1 : 0
@@ -586,7 +563,7 @@ final class MetalInterpolator {
         enc.setBytes(&cp, length: MemoryLayout<ConfParams>.stride, index: 0)
         dispatch(enc, psConf, confMask!)
         if let ps = psSceneCut, let ct = cutTex {
-            // v3: cut / flash / menu detector (mean motion-compensated error) → renderer shows the real frame.
+            // Cut / flash / menu detector (mean motion-compensated error): the renderer then shows the real frame.
             var tt = t
             enc.setComputePipelineState(ps)
             enc.setTexture(pa.levels[0], index: 0)
@@ -636,7 +613,7 @@ final class MetalInterpolator {
                               usePrior: Bool = false,
                               prevY: MTLTexture, curY: MTLTexture, outY: MTLTexture,
                               prevC: MTLTexture, curC: MTLTexture, outC: MTLTexture) {
-        // Optimized shaders read the pre-eroded confidence (1 tap); v1 shaders do the 9-tap minimum themselves.
+        // The v3 shaders read the pre-eroded confidence (1 tap); v1 does the 9-tap minimum itself.
         let confTex: MTLTexture = (optimized && psErode != nil && confEroded != nil) ? confEroded! : confMask!
         enc.setComputePipelineState(psRender)
         enc.setTexture(flows[0], index: 2)
@@ -851,9 +828,9 @@ final class MetalInterpolator {
         enc.endEncoding()
 
         cb.commit()
-        // Wait WITHOUT the lock (generate() holds it): the next real frame's picture pass (postProcess, capture queue)
-        // must never block behind this GPU work. Only the serial frame-gen queue touches the pyramid/flow state, so it
-        // can't change meanwhile; re-take the lock for the bookkeeping below (generate()'s defer releases it).
+        // Wait without the lock (generate() holds it), so the next real frame's picture pass never blocks behind this GPU
+        // work. Only the serial frame-gen queue touches the pyramid/flow state, so it can't change meanwhile. The lock is
+        // re-taken for the bookkeeping below and released by generate()'s defer.
         lock.unlock()
         cb.waitUntilCompleted()
         lock.lock()
@@ -1172,7 +1149,7 @@ final class MetalInterpolator {
                             threadsPerThreadgroup: MTLSize(width: tw, height: min(th, 16), depth: 1))
     }
 
-    // MARK: Shaders (v4 — preferred; self-contained library)
+    // MARK: Shaders (v4, self-contained library)
 
     private static let shaderSourceV4 = """
     #include <metal_stdlib>
@@ -1265,12 +1242,10 @@ final class MetalInterpolator {
         }
     }
 
-    // ---------------------------------------------------------------------------------------------------------
-    // Asymmetric block matching (one side's patch is fixed and held in registers, only the moving side is sampled
-    // per candidate). Backward flow F_b: fixed = cur, moving = prev, prev(x - v) ~ cur(x)  (sgn = -1).
+    // Asymmetric block matching: one side's patch is fixed and held in registers, only the moving side is sampled per
+    // candidate. Backward flow F_b: fixed = cur, moving = prev, prev(x - v) ~ cur(x)  (sgn = -1).
     // Forward flow  F_f: fixed = prev, moving = cur, cur(x + v) ~ prev(x)  (sgn = +1).
     // Both store v = prev->cur displacement, in this level's pixels.
-    // ---------------------------------------------------------------------------------------------------------
 
     // SAD of the fixed patch against the moving texture around p; early exit (1e9) once it reaches `limit`.
     template <int K>
@@ -1408,8 +1383,8 @@ final class MetalInterpolator {
                 if (a > 1e-5) { bestV.y += clamp((cu - cd) / (2.0 * a), -0.5, 0.5); }
             }
         }
-        // Ambiguous match (a clearly different vector fits almost as well: repeating windows, fences): don't gamble
-        // on a lookalike - fall back toward the coarse vector, blended with last frame's motion when we have it.
+        // Ambiguous match (a clearly different vector fits almost as well: repeating windows, fences): fall back toward the
+        // coarse vector, blended with last frame's motion when available.
         if (hasInit && best2 < 1e8) {
             const float ratio = best / max(best2, 1e-4);
             const float amb = smoothstep(0.80, 0.97, ratio);
@@ -1589,8 +1564,8 @@ final class MetalInterpolator {
     }
 
     // Scene cut / flash decision (1 thread): histogram divergence (min over shifts of the region average, FSR3
-    // threshold 0.45) OR the v3 test (motion-compensated error still high). Written to a texture for the renderer
-    // and to a shared buffer the CPU reads after the frame.
+    // threshold 0.45) or a motion-compensated error that is still high. Written to a texture for the renderer and to a
+    // shared buffer the CPU reads after the frame.
     kernel void sceneCut4(texture2d<float, access::sample> prevT [[texture(0)]],
                           texture2d<float, access::sample> curT  [[texture(1)]],
                           texture2d<float, access::sample> flowB [[texture(2)]],
@@ -1844,7 +1819,7 @@ final class MetalInterpolator {
     }
     """
 
-    // MARK: Shaders (v3 "optimized" — previous engine, used if v4 fails to compile)
+    // MARK: Shaders (v3, used if v4 fails to compile)
 
     private static let shaderSource = """
     #include <metal_stdlib>
@@ -1888,10 +1863,8 @@ final class MetalInterpolator {
         dst.write(half4(src.sample(lin, p).r, 0.0h, 0.0h, 1.0h), gid);
     }
 
-    // Symmetric block matching around v0 (patch size K is a compile-time constant so loops unroll).
-    // For t == 1 (cur side fixed) or t == 0 (prev side fixed) the fixed patch is fetched once into registers.
-    // Cost of one candidate vector (half-precision SAD over the patch, early exit once it reaches `limit`),
-    // plus the off-screen penalty.
+    // Cost of one candidate vector: half-precision SAD over the patch (early exit once it reaches `limit`) plus the
+    // off-screen penalty. The patch size K is a compile-time constant so loops unroll.
     template <int K>
     inline float candCost(texture2d<half, access::sample> prevT, texture2d<half, access::sample> curT,
                           thread const half* fixedP, bool fixA, bool fixB,
@@ -1914,10 +1887,9 @@ final class MetalInterpolator {
         return float(cost) + (outside ? 0.5 : 0.0);
     }
 
-    // Symmetric block matching around v0 (patch size K is a compile-time constant so loops unroll).
-    // For t == 1 (cur side fixed) or t == 0 (prev side fixed) the fixed patch is fetched once into registers.
-    // v3: also tries the temporal prior vp (weight pw = its validity) and the camera-motion vector vg, adds a mild
-    // pull toward the prior, and when the match is ambiguous (repeating texture) falls back toward the prior.
+    // Symmetric block matching around v0. For t == 1 (cur side fixed) or t == 0 (prev side fixed) the fixed patch is
+    // fetched once into registers. Also tries the temporal prior vp (weight pw = its validity) and the camera-motion
+    // vector vg, with a mild pull toward the prior.
     template <int K>
     inline float2 searchCore(texture2d<half, access::sample> prevT, texture2d<half, access::sample> curT,
                              float2 x, float2 v0, float2 vp, float pw, float2 vg, bool hg,
@@ -1966,9 +1938,8 @@ final class MetalInterpolator {
                 best2 = fc;
             }
         }
-        // Ambiguous match (a clearly different motion fits almost as well = repeating pattern, e.g. building
-        // windows): don't gamble on a lookalike — keep the coarse-level motion (blended with last frame's motion
-        // when we have it), which the pattern can't fool.
+        // Ambiguous match (a clearly different motion fits almost as well, e.g. building windows): keep the coarse-level
+        // motion, blended with last frame's motion when available.
         if (P.hasInit != 0 && best2 < 1e8) {
             float ratio = best / max(best2, 1e-4);
             float amb = smoothstep(0.80, 0.97, ratio);
@@ -1994,8 +1965,7 @@ final class MetalInterpolator {
             float2 s = float2(initF.get_width(), initF.get_height()) / float2(outF.get_width(), outF.get_height());
             v0 = initF.sample(lin, x * s).xy / s;
         }
-        // v3: temporal prior (last frame's final half-res flow, same anchor) and camera motion, both scaled to
-        // this level's pixels.
+        // Temporal prior (last frame's final half-res flow, same anchor) and camera motion, both scaled to this level's pixels.
         float2 vp = float2(0.0);
         float pw = 0.0;
         if (P.hasPrior != 0) {
@@ -2012,7 +1982,7 @@ final class MetalInterpolator {
         outF.write(float4(bv, 0.0, 0.0), gid);
     }
 
-    // v3: robust camera motion = vector median (L1) of an 8x8 grid of coarsest-level vectors, in 1/2-res px.
+    // Robust camera motion = vector median (L1) of an 8x8 grid of coarsest-level vectors, in 1/2-res px.
     kernel void globalMotion(texture2d<float, access::read>  topF [[texture(0)]],
                              texture2d<float, access::write> outG [[texture(1)]],
                              constant float& toHalf [[buffer(0)]],
@@ -2036,8 +2006,8 @@ final class MetalInterpolator {
         outG.write(float4(bv * toHalf, 0.0, 1.0), uint2(0, 0));
     }
 
-    // v3: scene cut / flash / menu detector. Mean motion-compensated error over a 16x9 grid; if the best
-    // motion still can't explain the change, the renderer shows the real frame and the temporal prior resets.
+    // Scene cut / flash / menu detector. Mean motion-compensated error over a 16x9 grid; if the best motion still can't
+    // explain the change, the renderer shows the real frame and the temporal prior resets.
     kernel void sceneCut(texture2d<float, access::sample> prevT [[texture(0)]],
                          texture2d<float, access::sample> curT  [[texture(1)]],
                          texture2d<float, access::sample> flow  [[texture(2)]],
@@ -2062,7 +2032,7 @@ final class MetalInterpolator {
         outC.write(float4(cut, err, raw, 1.0), uint2(0, 0));
     }
 
-    // v3: next frame's temporal prior = this frame's final flow (validity 1), or nothing after a scene cut.
+    // Next frame's temporal prior = this frame's final flow (validity 1), or nothing after a scene cut.
     kernel void priorUpdate(texture2d<float, access::read>  flow [[texture(0)]],
                             texture2d<float, access::read>  cutT [[texture(1)]],
                             texture2d<float, access::write> outP [[texture(2)]],
@@ -2175,7 +2145,7 @@ final class MetalInterpolator {
         outF.write(float4(med9(px), med9(py), 0.0, 0.0), gid);
     }
 
-    // Confidence: 1 where the motion vector explains the change well and the pixel actually moves, else 0.
+    // 1 where the motion vector explains the change well and the pixel actually moves, else 0.
     kernel void confidence(texture2d<float, access::sample> prevT [[texture(0)]],
                            texture2d<float, access::sample> curT  [[texture(1)]],
                            texture2d<float, access::sample> flow  [[texture(2)]],
@@ -2247,7 +2217,7 @@ final class MetalInterpolator {
             float2 bb = flowB.sample(lin, x + (1.0 - P.t) * v).xy;
             prevVis = 1.0 - smoothstep(lo, hi, length(fa - v));
             curVis = 1.0 - smoothstep(lo, hi, length(bb - v));
-            // Neither agrees: that's bad flow, not occlusion — leave it to the confidence mask.
+            // Neither agrees: that's bad flow, not occlusion. Leave it to the confidence mask.
             if (prevVis + curVis < 0.2) { prevVis = 1.0; curVis = 1.0; }
         }
         outO.write(float4(prevVis, curVis, 0, 1), gid);
@@ -2273,7 +2243,7 @@ final class MetalInterpolator {
         // Confidence was already eroded (neighbourhood minimum) at half res; then remove HUD areas.
         float m = conf.sample(lin, x * s).r;
         m *= 1.0 - saturate(hud.sample(nlin, uv).r);
-        m *= 1.0 - saturate(cutT.read(uint2(0, 0)).r);       // v3: scene cut / flash → show the real frame
+        m *= 1.0 - saturate(cutT.read(uint2(0, 0)).r);       // scene cut / flash → show the real frame
         float2 occ = occT.sample(nlin, uv).rg;
         float4 outc;
         if (P.extrap != 0) {
@@ -2284,8 +2254,8 @@ final class MetalInterpolator {
             float len = length(d);
             if (len > P.maxShift) d *= P.maxShift / len;
             if (P.usePrior != 0) {
-                // v3: where this frame's motion disagrees with last frame's (camera turning / accelerating),
-                // predict less far ahead — that's where extrapolation wobbles.
+                // Where this frame's motion disagrees with last frame's (camera turning / accelerating), predict less far ahead:
+                // extrapolation is least reliable there.
                 float4 pr = priorT.sample(lin, (x - k * v) * s);
                 float dis = length(v2 * s - pr.xy);            // in 1/2-res px
                 d *= 1.0 - 0.7 * smoothstep(1.0, 4.0, dis) * saturate(pr.z);
@@ -2348,7 +2318,7 @@ final class MetalInterpolator {
     }
     """
 
-    // MARK: Shaders (v1 fallback — the previous, known-good kernels; used only if the optimized ones fail to compile)
+    // MARK: Shaders (v1, used if v3 fails to compile)
 
     private static let shaderSourceV1 = """
     #include <metal_stdlib>
@@ -2447,7 +2417,7 @@ final class MetalInterpolator {
         outF.write(float4(bv, 0, 0), gid);
     }
 
-    // Confidence: 1 where the motion vector explains the change well and the pixel actually moves, else 0.
+    // 1 where the motion vector explains the change well and the pixel actually moves, else 0.
     kernel void confidence(texture2d<float, access::sample> prevT [[texture(0)]],
                            texture2d<float, access::sample> curT  [[texture(1)]],
                            texture2d<float, access::sample> flow  [[texture(2)]],
@@ -2502,7 +2472,7 @@ final class MetalInterpolator {
             float2 bb = flowB.sample(lin, x + (1.0 - P.t) * v).xy;
             prevVis = 1.0 - smoothstep(lo, hi, length(fa - v));
             curVis = 1.0 - smoothstep(lo, hi, length(bb - v));
-            // Neither agrees: that's bad flow, not occlusion — leave it to the confidence mask.
+            // Neither agrees: that's bad flow, not occlusion. Leave it to the confidence mask.
             if (prevVis + curVis < 0.2) { prevVis = 1.0; curVis = 1.0; }
         }
         outO.write(float4(prevVis, curVis, 0, 1), gid);

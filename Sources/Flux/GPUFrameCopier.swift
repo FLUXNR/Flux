@@ -2,13 +2,10 @@ import Foundation
 import Metal
 import CoreVideo
 
-/// Copies the frames handed to the encoders (instant-replay ring, recorder) into the encoder's own 8-bit 4:2:0
-/// (`420v`) pool on the GPU: a blit for 8-bit sources, one tiny compute dispatch per plane for the 10-bit (`x420`)
-/// frames the picture pass produces.
+/// Copies frames for the encoders (instant replay, recorder) into an 8-bit 4:2:0 (`420v`) pool on the GPU: a blit for
+/// 8-bit sources, a compute pass per plane for 10-bit (`x420`) frames. It never blocks the caller.
 ///
-/// Replaces a VTPixelTransferSession copy / 10→8-bit conversion per shown frame (up to 120 per second) and never
-/// blocks the caller: `done` runs on a Metal completion thread once the copy has finished. The copy itself is still
-/// needed: the encoder may hold a frame for a while and must never hold the capture card's (small) buffer pool.
+/// The copy is needed because an encoder may hold a frame for a while, and the capture card's buffer pool is small.
 ///
 /// Not thread-safe: call `copy` from one serial queue (each user owns its own instance).
 final class GPUFrameCopier {

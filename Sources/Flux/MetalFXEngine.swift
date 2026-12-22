@@ -3,24 +3,18 @@ import Metal
 import MetalFX
 import CoreVideo
 
-/// Frame generation with Apple's MetalFX frame interpolator (the "frame generation" games use).
+/// Frame generation with Apple's MetalFX frame interpolator.
 ///
-/// Header facts this file relies on (MTLFXFrameInterpolator.h, macOS 26/27 SDK on the user's Mac):
-///  • ONE output per encode, between prevColorTexture and colorTexture; there is no phase/time input → 2× midpoint only.
-///    It cannot extrapolate ("low lag"); callers fall back to the GPU engine.
-///  • motionVectorScaleX/Y = 1 → each vector, in pixels, points from the pixel in colorTexture to where it was in
-///    prevColorTexture (object moving +10,+10 → (-10,-10)), Metal coordinates with (0,0) top-left.
-///  • shouldResetHistory = NO → prevColorTexture must hold what colorTexture held on the previous encode.
-///  • outputTexture must use private storage. depthReversed defaults to YES (0 = far); we set NO and clear depth to 1.
+/// Rules from the MTLFXFrameInterpolator header that this file relies on:
+///  • One output per encode, halfway between prevColorTexture and colorTexture. There is no time input, so it only does
+///    2× and can't extrapolate.
+///  • With motionVectorScale = 1, each vector (in pixels, top-left origin) points from the pixel in colorTexture to where
+///    it was in prevColorTexture.
+///  • With shouldResetHistory = NO, prevColorTexture must hold what colorTexture held on the previous encode.
+///  • outputTexture must use private storage. depthReversed defaults to YES; we set NO and clear depth to 1.
 ///
-/// Anti-flicker changes vs the first version (see FINDINGS.md):
-///  1. Exact YCbCr→RGB→YCbCr round trip: no clamping (rgba16Float keeps out-of-gamut values), chroma upsampled by
-///     replication and downsampled by a 2×2 box, so real content comes back bit-identical instead of slightly
-///     softer/duller every other frame.
-///  2. No MetalFX UI texture. HUD-mask areas and pixels that don't change between the two real frames are taken
-///     straight from the real current frame in our final pass, so static areas can't shimmer between the
-///     interpolator's resampled output and the sharp real frames.
-///  3. deltaTime is clamped and settable per frame (set it to the real gap between the two input frames).
+/// To avoid flicker between real and generated frames, the YCbCr → RGB → YCbCr round trip is exact (no clamping, chroma
+/// replicated and box-filtered back), and static or HUD-protected pixels are copied from the real current frame.
 final class MetalFXEngine {
     /// Encodes pyramid + flow for (prev, cur) into `cb` and returns the half-res flow texture (rg16Float, vectors in
     /// half-res pixels, anchored at `cur`: prev(x - v) ≈ cur(x)).

@@ -2,15 +2,19 @@ import Foundation
 import Metal
 import QuartzCore
 import CoreVideo
+import VideoToolbox
 
-/// Clean viewer, lowest latency: every captured frame is drawn straight to a CAMetalLayer and presented
-/// immediately (no vsync wait, no compositor queue, no copies, no processing). May tear slightly — that's the price
-/// of zero added delay.
+/// Direct view: every captured frame is drawn straight to a CAMetalLayer and presented immediately, without
+/// waiting for vsync. It can tear slightly in exchange for the lowest delay.
+///
+/// HDR10/HLG is either passed through to a 10-bit EDR layer or tone-mapped to BT.709 SDR.
+/// Formats the shader can't read directly (2vuy, yuvs, v210, BGRA …) are converted on the render queue.
 final class CleanRenderer {
     let layer = CAMetalLayer()
     private let device: MTLDevice
     private let queue: MTLCommandQueue
-    private let pipeline: MTLRenderPipelineState
+    private let pipeline: MTLRenderPipelineState          // bgra8Unorm: SDR and tone-mapped HDR
+    private let pipelineHDR: MTLRenderPipelineState       // bgr10a2Unorm: PQ / HLG passthrough into an EDR layer
     private var cache: CVMetalTextureCache?
     private let renderQueue = DispatchQueue(label: "flux.clean", qos: .userInteractive)
     private var busy = false
@@ -19,6 +23,13 @@ final class CleanRenderer {
     var drawn = 0
     private(set) var gpuErrors = 0
     private var cacheKey = ""
+    // Conversion of formats the shader can't sample (render-queue confined)
+    private var convSession: VTPixelTransferSession?
+    private var convPool: CVPixelBufferPool?
+    private var convKey = ""
+    private var convLogged = false
+    // Layer configuration currently applied (render-queue confined)
+    private var appliedLayerMode = -1                     // 0 SDR, 1 PQ EDR, 2 HLG EDR
 
     /// Picture options for the clean view, applied in the same draw (no extra pass, no extra delay).
     struct Params {
@@ -45,6 +56,12 @@ final class CleanRenderer {
         get { lock.lock(); defer { lock.unlock() }; return _params }
         set { lock.lock(); _params = newValue; lock.unlock() }
     }
+    private var _color = ColorDecision()
+    /// Colour decision from the pipeline (SignalMonitor + ColorPolicy). Thread-safe.
+    var color: ColorDecision {
+        get { lock.lock(); defer { lock.unlock() }; return _color }
+        set { lock.lock(); _color = newValue; lock.unlock() }
+    }
 
     init?() {
         guard let dev = MTLCreateSystemDefaultDevice(), let q = dev.makeCommandQueue() else { return nil }
@@ -52,6 +69,7 @@ final class CleanRenderer {
         let src = """
         #include <metal_stdlib>
         using namespace metal;
+        \(ColorMSL.common)
         struct VOut { float4 pos [[position]]; float2 uv; };
         vertex VOut vmain(uint vid [[vertex_id]]) {
             float2 p = float2(float((vid << 1) & 2), float(vid & 2));
@@ -62,13 +80,14 @@ final class CleanRenderer {
         fragment float4 fmain(VOut in [[stage_in]],
                               texture2d<float> ty [[texture(0)]],
                               texture2d<float> tc [[texture(1)]],
-                              constant CP& P [[buffer(0)]]) {
+                              constant CP& P [[buffer(0)]],
+                              constant ColorUniforms& U [[buffer(1)]]) {
             constexpr sampler s(filter::linear, address::clamp_to_edge);
             float2 uv = in.uv;
             float y = ty.sample(s, uv).r;
             if (P.sharp > 0.0) {
                 // Contrast-adaptive sharpening while upscaling to the screen: crisper edges and text,
-                // backs off on already-contrasty edges so it doesn't ring.
+                // backs off on already-contrasty edges so it doesn't ring. (On PQ data it works on perceptual luma.)
                 float2 tx = float2(P.texelX, P.texelY);
                 float n = ty.sample(s, uv + float2(0.0, -tx.y)).r;
                 float so = ty.sample(s, uv + float2(0.0, tx.y)).r;
@@ -80,7 +99,13 @@ final class CleanRenderer {
                 float wgt = -amp * P.sharp * 0.2;
                 y = (y + wgt * (n + so + e + w)) / (1.0 + 4.0 * wgt);
             }
-            float2 c = tc.sample(s, uv).rg - 0.5;
+            float2 cRaw = tc.sample(s, uv).rg;
+            if (U.mode > 0.5) {
+                // HDR: no SDR levels/contrast (they would clip PQ highlights). 1 = PQ/HLG code values for the
+                // EDR layer, 2 = tone-mapped BT.709.
+                return float4(ff_decode(y, cRaw, U), 1.0);
+            }
+            float2 c = cRaw - U.cOff;
             if (P.colorOn > 0.5) {
                 float span = max(P.white - P.black, 0.1);
                 float yn = (y - P.black) / span;
@@ -88,9 +113,9 @@ final class CleanRenderer {
                 c *= min((P.hi - P.lo) / span, 1.6) * P.sat;
                 y = P.lo + yn * (P.hi - P.lo);
             }
-            if (P.full < 0.5) { y = (y - 16.0 / 255.0) * (255.0 / 219.0); c *= 255.0 / 224.0; }
-            float3 rgb = float3(y + 1.5748 * c.y, y - 0.1873 * c.x - 0.4681 * c.y, y + 1.8556 * c.x);
-            return float4(saturate(rgb), 1.0);
+            y = (y - U.yOff) * U.yScale;
+            c *= U.cScale;
+            return float4(saturate(ff_ycc2rgb(y, c, int(U.matrix))), 1.0);
         }
         """
         do {
@@ -100,6 +125,8 @@ final class CleanRenderer {
             d.fragmentFunction = lib.makeFunction(name: "fmain")
             d.colorAttachments[0].pixelFormat = .bgra8Unorm
             pipeline = try dev.makeRenderPipelineState(descriptor: d)
+            d.colorAttachments[0].pixelFormat = .bgr10a2Unorm
+            pipelineHDR = try dev.makeRenderPipelineState(descriptor: d)
         } catch {
             vlog("clean renderer shader failed: \(error)")
             return nil
@@ -115,6 +142,7 @@ final class CleanRenderer {
         layer.colorspace = CGColorSpace(name: CGColorSpace.itur_709)
         layer.isOpaque = true
         layer.backgroundColor = CGColor(gray: 0, alpha: 1)
+        appliedLayerMode = 0
     }
 
     /// Call from the capture queue. Never blocks it: if a draw is in flight, only the newest frame is kept.
@@ -129,9 +157,8 @@ final class CleanRenderer {
     private func drawLoop(_ first: CVPixelBuffer) {
         var next: CVPixelBuffer? = first
         while let pb = next {
-            // This loop can run for minutes without returning to GCD (a new frame is always pending at 60–120 fps),
-            // so the queue's autorelease pool never drains: nextDrawable()'s drawables and the command buffers would
-            // pile up, the layer runs out of its 3 drawables and nextDrawable() starts blocking for 1 s each.
+            // This loop can run for minutes without returning to GCD, so drain the pool here. Otherwise the layer runs out
+            // of its 3 drawables and nextDrawable() blocks for up to 1 s.
             autoreleasepool { draw(pb) }
             lock.lock()
             next = pendingFrame; pendingFrame = nil
@@ -140,23 +167,83 @@ final class CleanRenderer {
         }
     }
 
-    private func draw(_ pb: CVPixelBuffer) {
-        guard let cache, CVPixelBufferGetPlaneCount(pb) == 2 else { return }
+    /// SDR / tone-mapped: 8-bit BT.709 layer. EDR: 10-bit layer in the signal's own BT.2100 colour space; the system
+    /// maps PQ to the XDR panel's current headroom using the HDR10 metadata.
+    private func applyLayerMode(_ d: ColorDecision) {
+        let mode = (d.hdr && d.output == .edr) ? (d.transfer == .hlg ? 2 : 1) : 0
+        guard mode != appliedLayerMode else { return }
+        appliedLayerMode = mode
+        CATransaction.begin(); CATransaction.setDisableActions(true)
+        switch mode {
+        case 1, 2:
+            layer.pixelFormat = .bgr10a2Unorm
+            layer.wantsExtendedDynamicRangeContent = true
+            layer.colorspace = CGColorSpace(name: mode == 2 ? CGColorSpace.itur_2100_HLG : CGColorSpace.itur_2100_PQ)
+            layer.edrMetadata = mode == 2 ? CAEDRMetadata.hlg
+                : CAEDRMetadata.hdr10(minLuminance: 0.005, maxLuminance: d.srcPeakNits, opticalOutputScale: 100)
+        default:
+            layer.edrMetadata = nil
+            layer.wantsExtendedDynamicRangeContent = false
+            layer.pixelFormat = .bgra8Unorm
+            layer.colorspace = CGColorSpace(name: CGColorSpace.itur_709)
+        }
+        CATransaction.commit()
+        vlog("clean renderer: layer → \(["SDR 8-bit BT.709", "EDR 10-bit BT.2100 PQ", "EDR 10-bit BT.2100 HLG"][mode])")
+    }
+
+    /// Formats the two-texture shader can't read → 4:2:0 bi-planar (8-bit, or 10-bit for 10-bit sources), values kept.
+    private func convertIfNeeded(_ pb: CVPixelBuffer) -> CVPixelBuffer? {
         let fmt = CVPixelBufferGetPixelFormatType(pb)
-        // Release cached textures for old IOSurfaces when the source changes (resolution/format switch) and
-        // periodically; otherwise the cache keeps textures for buffers that no longer exist.
+        if ColorDetect.isBiPlanar(fmt) { return pb }
+        let w = CVPixelBufferGetWidth(pb), h = CVPixelBufferGetHeight(pb)
+        let full = ColorDetect.isFullRange(fmt)
+        let dstFmt: OSType = ColorDetect.is16Bit(fmt) ? (full ? fcc("xf20") : fcc("x420")) : (full ? fcc("420f") : fcc("420v"))
+        let key = "\(w)x\(h)x\(dstFmt)"
+        if convPool == nil || key != convKey {
+            let attrs: [String: Any] = [
+                kCVPixelBufferPixelFormatTypeKey as String: dstFmt,
+                kCVPixelBufferWidthKey as String: w, kCVPixelBufferHeightKey as String: h,
+                kCVPixelBufferIOSurfacePropertiesKey as String: [:] as [String: Any],
+                kCVPixelBufferMetalCompatibilityKey as String: true,
+            ]
+            var p: CVPixelBufferPool?
+            CVPixelBufferPoolCreate(kCFAllocatorDefault, [kCVPixelBufferPoolMinimumBufferCountKey as String: 4] as CFDictionary, attrs as CFDictionary, &p)
+            convPool = p; convKey = key
+        }
+        if convSession == nil { VTPixelTransferSessionCreate(allocator: kCFAllocatorDefault, pixelTransferSessionOut: &convSession) }
+        guard let pool = convPool, let session = convSession else { return nil }
+        var dst: CVPixelBuffer?
+        guard CVPixelBufferPoolCreatePixelBuffer(kCFAllocatorDefault, pool, &dst) == kCVReturnSuccess, let dst else { return nil }
+        CVBufferPropagateAttachments(pb, dst)               // same colour tags → VT converts layout only, no colour matching
+        guard VTPixelTransferSessionTransferImage(session, from: pb, to: dst) == noErr else { return nil }
+        if !convLogged { convLogged = true; vlog("clean renderer: converting \(fccString(fmt)) → \(fccString(dstFmt)) on the GPU queue") }
+        return dst
+    }
+
+    private func draw(_ input: CVPixelBuffer) {
+        guard let cache, let pb = convertIfNeeded(input), CVPixelBufferGetPlaneCount(pb) == 2 else { return }
+        let fmt = CVPixelBufferGetPixelFormatType(pb)
+        let d = color
+        applyLayerMode(d)
+        // Release cached textures when the source changes, and periodically; otherwise the cache keeps textures for
+        // buffers that no longer exist.
         let ck = "\(CVPixelBufferGetWidth(pb))x\(CVPixelBufferGetHeight(pb))x\(fmt)"
         if ck != cacheKey { CVMetalTextureCacheFlush(cache, 0); cacheKey = ck }
-        // 10-bit HDR/native formats (x420/xf20) store 16-bit samples: an 8-bit texture view of them fails.
-        let tenBit = fmt == kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange || fmt == kCVPixelFormatType_420YpCbCr10BiPlanarFullRange
+        // 10-bit formats (x420/xf20/x422/…) store 16-bit samples: an 8-bit texture view of them fails.
+        let tenBit = ColorDetect.is16Bit(fmt)
         let yFmt: MTLPixelFormat = tenBit ? .r16Unorm : .r8Unorm
         let cFmt: MTLPixelFormat = tenBit ? .rg16Unorm : .rg8Unorm
+        let full = d.dataIsFull(fmt)                      // pixel format, unless Limited/Full is forced
         var P = params
-        P.full = (fmt == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange || fmt == kCVPixelFormatType_420YpCbCr10BiPlanarFullRange) ? 1 : 0
-        P.lo = P.full > 0.5 ? 0 : 16.0 / 255.0
-        P.hi = P.full > 0.5 ? 1 : 235.0 / 255.0
+        P.full = full ? 1 : 0
+        P.lo = full ? 0 : 16.0 / 255.0
+        P.hi = full ? 1 : 235.0 / 255.0
         P.texelX = 1.0 / Float(max(CVPixelBufferGetWidth(pb), 1))
         P.texelY = 1.0 / Float(max(CVPixelBufferGetHeight(pb), 1))
+        var U = ColorUniforms()
+        U.setInput(full: full, sixteenBit: tenBit)
+        U.setDecision(d)
+        if !d.hdr { U.mode = 0 }
         var cy: CVMetalTexture?, cc: CVMetalTexture?
         CVMetalTextureCacheCreateTextureFromImage(kCFAllocatorDefault, cache, pb, nil, yFmt,
                                                   CVPixelBufferGetWidthOfPlane(pb, 0), CVPixelBufferGetHeightOfPlane(pb, 0), 0, &cy)
@@ -170,7 +257,8 @@ final class CleanRenderer {
         rp.colorAttachments[0].clearColor = MTLClearColor(red: 0, green: 0, blue: 0, alpha: 1)
         rp.colorAttachments[0].storeAction = .store
         guard let enc = cb.makeRenderCommandEncoder(descriptor: rp) else { return }
-        enc.setRenderPipelineState(pipeline)
+        // The drawable's format follows the layer (switched above); pick the matching pipeline.
+        enc.setRenderPipelineState(drawable.texture.pixelFormat == .bgr10a2Unorm ? pipelineHDR : pipeline)
         let vp = viewport
         if vp.width > 1 && vp.height > 1 {
             enc.setViewport(MTLViewport(originX: Double(vp.minX), originY: Double(vp.minY),
@@ -179,6 +267,7 @@ final class CleanRenderer {
         enc.setFragmentTexture(ty, index: 0)
         enc.setFragmentTexture(tc, index: 1)
         enc.setFragmentBytes(&P, length: MemoryLayout<Params>.stride, index: 0)
+        enc.setFragmentBytes(&U, length: MemoryLayout<ColorUniforms>.stride, index: 1)
         enc.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
         enc.endEncoding()
         cb.present(drawable)

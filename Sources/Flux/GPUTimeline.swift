@@ -1,12 +1,10 @@
 import Foundation
 import Metal
 
-/// Records the GPU execution intervals (MTLCommandBuffer gpuStartTime…gpuEndTime, host seconds) of the app's GPU work
-/// so the stats can show what a frame generation really costs and how much of its GPU span overlapped our other GPU
-/// work (the real frame's picture pass on its own queue, replay/recorder copies).
+/// Records when the app's command buffers ran on the GPU, so the stats can show what a frame generation costs and how
+/// much of it overlapped other GPU work (picture pass, replay and recorder copies).
 ///
-/// Thread-safe; `note` is called from Metal completion threads / the frame-gen and capture queues, `drain` from the
-/// stats timer. Costs one lock + an append per command buffer.
+/// Thread-safe: `note` is called from Metal completion threads and the capture queues, `drain` from the stats timer.
 final class GPUTimeline {
     static let shared = GPUTimeline()
     enum Kind: Int { case gen = 0, post = 1, copy = 2 }

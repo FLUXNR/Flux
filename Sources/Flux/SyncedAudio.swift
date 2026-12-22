@@ -2,20 +2,17 @@ import Foundation
 import AVFoundation
 import CoreMedia
 
-/// Lip-synced game audio for the frame-gen modes.
+/// Lip-synced game audio on the same timebase as the display layer. The pipeline currently keeps it off and plays audio
+/// through AVCaptureAudioPreviewOutput instead (see Pipeline.init), but its synchronizer still drives the display clock.
 ///
-/// Today audio goes through AVCaptureAudioPreviewOutput, which plays the instant it arrives, while video is shown at
-/// "capture time + delay" (25–80 ms). This class plays the capture audio through an AVSampleBufferAudioRenderer that
-/// sits on the SAME AVSampleBufferRenderSynchronizer as the display layer, so both are scheduled on one timebase:
+/// An AVSampleBufferAudioRenderer sits on the same AVSampleBufferRenderSynchronizer as the display layer, so both follow
 ///     presentation time = capture-clock time − delay
 ///
-/// Rules this respects (AVFoundation):
-///  • A renderer added to a synchronizer must NOT have its own controlTimebase → FrameDisplay stops creating one and
-///    uses `synchronizer.timebase` (read-only) for `now` instead. See INTEGRATION.md.
-///  • The synchronizer's timebase is driven by the audio output device clock while an audio renderer is attached, not
-///    by the capture session clock → a slow drift corrector slews the rate (±0.2 %) and hard-resyncs on big errors.
+/// AVFoundation rules:
+///  • A renderer added to a synchronizer must not have its own controlTimebase.
+///  • While an audio renderer is attached, the output device's clock drives the timebase, not the capture clock. A slow
+///    corrector slews the rate (±0.2 %) and resyncs on big errors.
 ///
-/// Direct mode doesn't use this (it presents video immediately) — keep the preview output there (no added delay).
 /// Thread-safety: all mutation happens on `q`; public methods can be called from any queue.
 final class SyncedAudio {
     let synchronizer = AVSampleBufferRenderSynchronizer()
@@ -27,6 +24,7 @@ final class SyncedAudio {
     private var started = false
     private var enabledFlag = false
     private var displayAttached = false
+    private var lastAnchoredDelay: Double?
     private var driftTimer: DispatchSourceTimer?
     private var observers: [NSObjectProtocol] = []
 
@@ -34,7 +32,7 @@ final class SyncedAudio {
     // being dropped by the renderer — keeps sound continuous; lip-sync error is then = the shift (shown in stats).
     private var audioLagPeak: Double = 0          // seconds: capture-clock now − sample PTS on arrival (peak-held)
     private(set) var audioShift: Double = 0       // seconds currently added to audio PTS
-    private let maxAudioShift = 0.150      // the Elgato 4K S delivers audio ~95–100 ms after its video
+    private let maxAudioShift = 0.150      // cards can deliver audio ~100 ms after its video (e.g. Elgato 4K S)
     private var lastAudioArrival = CFAbsoluteTimeGetCurrent()
 
     // Stats (read from any thread; approximate is fine)
@@ -48,7 +46,16 @@ final class SyncedAudio {
 
     /// How much display delay audio needs to be perfectly in sync with no shift (ms). The pipeline may fold this
     /// into its target delay if it prefers exact sync over the last few ms of video latency.
-    var requiredDelayMs: Double { (audioLagPeak + 0.004) * 1000 }
+    var requiredDelayMs: Double { (audioLagPeak + Self.outputLead) * 1000 }
+    /// How far ahead of "now" on the timebase a buffer must be enqueued for the audio device to actually play it
+    /// (output latency + IO buffer). With only a few ms the renderer treats buffers as already late and drops them → silence.
+    static let outputLead = 0.035
+    /// Diagnostics: smallest lead (ms) a buffer had when enqueued in the last stats window, buffers enqueued/late.
+    private(set) var minLeadMs: Double = .infinity
+    private(set) var lateBuffers = 0
+    func takeLeadStats() -> (minLead: Double, late: Int) {
+        q.sync { let r = (minLeadMs, lateBuffers); minLeadMs = .infinity; lateBuffers = 0; return r }
+    }
     var audioShiftMs: Double { audioShift * 1000 }
 
     init() {
@@ -101,10 +108,12 @@ final class SyncedAudio {
             let changed = abs(seconds - self.delay) > 0.0005
             self.delay = seconds
             guard self.started, changed else { return }
+            let jump = abs(seconds - (self.lastAnchoredDelay ?? seconds))
             self.anchor()
-            // Queued audio was scheduled for the old delay: drop it so we don't hear a stutter/echo; the next buffers
-            // (~10 ms each) refill immediately.
-            self.renderer.flush()
+            self.lastAnchoredDelay = seconds
+            // The pipeline nudges the delay by a few ms all the time, and a flush on each nudge would cut the audio out. Only a
+            // big jump, where queued audio would stutter or echo, clears the queue.
+            if jump > 0.020 { self.renderer.flush() }
             self.recomputeShift()
         }
     }
@@ -172,13 +181,14 @@ final class SyncedAudio {
         var buf = sb
         if audioShift > 0.0005, let shifted = Self.shift(sb, by: audioShift) { buf = shifted }
 
-        // Check for failure BEFORE readiness: a failed renderer reports not-ready, so checking readiness first meant
-        // a failure was never seen and synced audio stayed silent until the next mode change.
+        // Check for failure before readiness: a failed renderer only reports not ready.
         if renderer.status == .failed {
             renderer.flush()
             resync(reason: "audio renderer failed: \(renderer.error?.localizedDescription ?? "?")")
         }
         guard renderer.isReadyForMoreMediaData else { droppedBuffers += 1; return }
+        let lead = CMTimeSubtract(CMSampleBufferGetPresentationTimeStamp(buf), CMTimebaseGetTime(synchronizer.timebase)).seconds * 1000
+        if lead.isFinite { minLeadMs = min(minLeadMs, lead); if lead < 0 { lateBuffers += 1 } }
         renderer.enqueue(buf)
         enqueuedBuffers += 1
     }
@@ -186,7 +196,7 @@ final class SyncedAudio {
     /// Audio needs (lag + margin) ≤ delay to play on time. If the display delay is shorter, shift audio later by the
     /// difference (capped) — small, consistent lip-sync offset instead of dropouts.
     private func recomputeShift() {
-        let need = audioLagPeak + 0.004 - delay
+        let need = audioLagPeak + Self.outputLead - delay
         let target = min(max(need, 0), maxAudioShift)
         // Change in ≥2 ms steps to avoid constant re-timing.
         if abs(target - audioShift) > 0.002 { audioShift = target }

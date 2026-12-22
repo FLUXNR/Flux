@@ -3,7 +3,7 @@ import AVFoundation
 import VideoToolbox
 import CoreImage
 
-/// Records exactly what Flux shows (incl. generated frames) as HEVC + AAC to ~/Movies/Flux.
+/// Records the frames Flux shows (generated ones included) as HEVC + AAC to ~/Movies/Flux.
 /// All work happens on its own queue; callers never block.
 final class Recorder {
     private let q = DispatchQueue(label: "flux.recorder", qos: .userInitiated)
@@ -99,7 +99,7 @@ final class Recorder {
             if now - self.lastDiskCheck > 2 {
                 self.lastDiskCheck = now
                 if let free = Self.freeBytes(), free < Self.minFreeBytes {
-                    self.finishAfterFailure("Recording stopped: disk almost full (\(free / 1_000_000) MB left).")
+                    self.finishAfterFailure("Recording stopped: the disk is almost full (\(free / 1_000_000) MB left).")
                     return
                 }
             }

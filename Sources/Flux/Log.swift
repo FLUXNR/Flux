@@ -34,12 +34,10 @@ enum Log {
     }
 
     // MARK: Crash breadcrumbs
-    //
-    // Two fixed C buffers hold the last known state ("state": refreshed by every stats tick) and the last notable
-    // event ("event": control commands, recoveries, sleep/wake, thermal…). On a fatal signal the handler writes both
-    // plus a raw backtrace straight to app.log's file descriptor with write(2) — no locks, no allocation, so it can't
-    // deadlock on Log.lock if the crash happened while another thread was logging (the old handler called Log.write,
-    // which takes an NSLock and allocates: a crash during logging turned into a silent hang).
+
+    // Two fixed C buffers hold the last known state and the last notable event. On a fatal signal the handler writes both,
+    // plus a raw backtrace, straight to the log's file descriptor with write(2). It takes no locks and allocates nothing,
+    // so it can't deadlock if the crash happened while another thread was logging.
 
     private static let crumbCap = 1024
     private static func makeBuf() -> UnsafeMutablePointer<CChar> {

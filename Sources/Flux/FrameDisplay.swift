@@ -23,6 +23,11 @@ final class DisplayView: NSView {
 
     required init?(coder: NSCoder) { fatalError("not used") }
 
+    /// Lets the layer use the screen's EDR headroom for PQ/HLG-tagged frames; `.automatic` for SDR. Main thread.
+    func setHighDynamicRange(_ on: Bool) {
+        displayLayer.preferredDynamicRange = on ? .high : .automatic
+    }
+
     enum Scaling: Int { case fit = 0, fill = 1, stretch = 2 }
     var scaling: Scaling = .fit { didSet { needsLayout = true } }
     /// 0 = same as fit, 1 = full fill (max crop). In between trades black bars for cropped edges.
@@ -32,10 +37,9 @@ final class DisplayView: NSView {
     weak var cleanRenderer: CleanRenderer?
     private var previewLayer: AVCaptureVideoPreviewLayer?
 
-    /// Clean viewer: show the capture session directly through Apple's preview layer (no copies, no processing,
-    /// no added delay). Pass nil to go back to the processed view.
+    /// The Direct view's layer, if it is shown.
     private var cleanLayer: CAMetalLayer?
-    /// Lowest-latency clean view: a CAMetalLayer drawn by CleanRenderer. Pass nil to remove.
+    /// Shows the CAMetalLayer drawn by CleanRenderer (Direct view). Pass nil to remove it.
     func setCleanLayer(_ l: CAMetalLayer?) {
         CATransaction.begin(); CATransaction.setDisableActions(true)
         cleanLayer?.removeFromSuperlayer()
@@ -133,6 +137,10 @@ final class FrameDisplay {
     /// (buffer, pts, isReal): isReal is false for generated ("G") frames.
     var onShown: ((CVPixelBuffer, CMTime, Bool) -> Void)?
     var superseded = 0
+    /// Frames refused because a newer one was already on screen (per stats window).
+    var rejectedOld = 0
+    /// Re-tags (EDR) or tone-maps (SDR) HDR frames right before they reach the layer. Pipeline queue.
+    var colorStage: ColorStage?
     // Health (cumulative, display queue): renderer failures recovered, frames dropped because the renderer's
     // queue was full, hard resets by the watchdog.
     private(set) var failures = 0
@@ -171,7 +179,7 @@ final class FrameDisplay {
         return CMTimebaseGetTime(sync.timebase)
     }
 
-    // Dev: dump displayed frames as JPEGs to the log folder (R = real, G = generated)
+    // Debugging: saves displayed frames as JPEGs next to the log (R = real, G = generated).
     private var dumpRemaining = 0
     private var dumpIndex = 0
     private let dumpQueue = DispatchQueue(label: "flux.dump", qos: .utility)
@@ -199,15 +207,16 @@ final class FrameDisplay {
     }
 
     @discardableResult
-    func enqueue(_ pixelBuffer: CVPixelBuffer, pts: CMTime, duration: CMTime, kind: String = "R", supersede: Bool = false) -> Bool {
+    func enqueue(_ inputBuffer: CVPixelBuffer, pts: CMTime, duration: CMTime, kind: String = "R", supersede: Bool = false) -> Bool {
         guard pts.isNumeric else { return false }          // invalid/indefinite timestamps would poison lastPTS
         if lastPTS.isValid && CMTimeCompare(pts, lastPTS) <= 0 {
             // A real frame beats predictions that were scheduled past it (game frame rate dipped): drop the queued
             // predictions (keeping what's on screen) and show the real frame.
-            guard supersede else { return false }
+            guard supersede else { rejectedOld += 1; return false }
             layer.sampleBufferRenderer.flush(removingDisplayedImage: false, completionHandler: nil)
             superseded += 1
         }
+        let pixelBuffer = colorStage?.process(inputBuffer) ?? inputBuffer
 
         if formatDescription == nil || !CMVideoFormatDescriptionMatchesImageBuffer(formatDescription!, imageBuffer: pixelBuffer) {
             formatDescription = nil

@@ -16,18 +16,17 @@ final class Pipeline: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate, AV
     private let queue = DispatchQueue(label: "flux.pipeline", qos: .userInteractive)
     private let sessionQueue = DispatchQueue(label: "flux.session")
     private let generator = FrameGenerator()
-    private let bench = FrameGenBenchmark()
 
     private var videoDevice: AVCaptureDevice?
     private var formatIndex: Int?            // session-queue confined
     private var videoInput: AVCaptureDeviceInput?
     private var audioInput: AVCaptureDeviceInput?
 
-    // --- Confined to `queue` ---
+    // Confined to `queue`
     private var mode: FrameGenMode = .auto
     private var displayHz: Double = 60
-    /// Output multiplier. Auto matches the display: 30 fps → 120 on a ProMotion screen (Smooth mode caps at 2×,
-    /// since every interpolated phase needs its own motion search).
+    /// Output multiplier. Auto matches the display, e.g. 30 fps → 120 on a 120 Hz screen. Smooth mode caps at 2×, since
+    /// every interpolated phase needs its own motion search.
     private var mult: Int {
         let cap = thermalCritical ? 2 : 4            // thermal .critical: lightest frame gen
         guard mode == .auto else { return mode == .fps40 ? mode.rawValue : min(mode.rawValue, cap) }
@@ -39,9 +38,9 @@ final class Pipeline: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate, AV
         }
         return lowLagActive ? m : 2
     }
-    // Auto multiplier with hysteresis (queue-confined). The old rule re-rounded displayHz / EMA(fps) on every frame, so a
-    // 30 fps game whose skipped repeats make the unique-frame gaps alternate 33/50 ms flipped 2×/3×/4× every few seconds.
-    private var autoMult = 0                     // 0 = not chosen yet (mult falls back to the old rule)
+    // Auto multiplier with hysteresis (queue-confined). A 30 fps game with repeats skipped has frame gaps that alternate
+    // between 33 and 50 ms, so deciding on every frame would flip the multiplier every few seconds.
+    private var autoMult = 0                     // 0 = not chosen yet (`mult` estimates it from frameInterval)
     private var autoMultCandidate = 0
     private var autoMultSince: Double = 0
     private var uniqueTimes: [Double] = []       // PTS (s) of the unique frames of the last second
@@ -83,9 +82,9 @@ final class Pipeline: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate, AV
     private var lastInputPTS = CMTime.invalid
     private var appliedDelay: Double = -1
     private var generatorError: String?
-    private var lagPeakMs: Double = 45      // start safe; it settles down over a few seconds
+    private var lagPeakMs: Double = 45      // capture → frame-gen-done latency, peak-held; starts safe and settles over a few seconds
     private var statArrival: Double = 0
-    private var statArrivalN = 0      // capture→frame-gen-done latency, peak-held
+    private var statArrivalN = 0
     private var copySession: VTPixelTransferSession?
     private var copyPool: CVPixelBufferPool?
     private var copyKey = ""
@@ -105,7 +104,7 @@ final class Pipeline: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate, AV
     private var lowLag = true
     private var ultra = false
     private var lagRecent: [Double] = []
-    private var genLagRecent: [Double] = []   // capture→predicted-frames-ready latencies      // recent capture→ready latencies (ultra mode targets their median)
+    private var genLagRecent: [Double] = []   // capture → predicted-frames-ready latencies
     // stats
     private var statInput = 0
     private var statSkipped = 0
@@ -117,7 +116,7 @@ final class Pipeline: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate, AV
     private var gpuModeEMA: [Double] = [0, 0]   // generation GPU span, smoothed, per quality mode: [normal, max]
     private var statSize = ""
     private var statOutSize = ""
-    /// "W×H" labels, rebuilt only when the size changes (was a String interpolation per frame).
+    /// "W×H" labels, rebuilt only when the size changes.
     private struct SizeLabel {
         var w = 0, h = 0, text = ""
         mutating func update(_ pb: CVPixelBuffer) {
@@ -129,7 +128,7 @@ final class Pipeline: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate, AV
     private var outLabel = SizeLabel()
     private var statsTimer: DispatchSourceTimer?
     private var lastStatsTime = CACurrentMediaTime()
-    // --- Stability (confined to `queue` unless noted) ---
+    // Stability (confined to `queue` unless noted)
     private var genToken = 0                      // bumped by resetStream(); stale generator callbacks are ignored
     private var busySince: Double = 0
     private var lastResetAt: Double = 0           // watchdog grace: engines/VT sessions can take seconds to start
@@ -158,6 +157,15 @@ final class Pipeline: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate, AV
 
     private let displayView: DisplayView
     private var captureFPS = 30
+    // Console, HDR and colour range. Queue-confined.
+    private let colorStage = ColorStage()
+    private let signal = SignalMonitor()
+    private var colorPolicy = ColorPolicy()
+    private var colorDecision = ColorDecision()
+    private var edrAvailable = false
+    private var userContrast: Float = 1
+    private var lastSignalInfo = ""
+    private var hdrHintShown = false
 
     init(state: AppState, displayView: DisplayView) {
         self.state = state
@@ -168,8 +176,13 @@ final class Pipeline: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate, AV
         captureFPS = state.captureFPS
         displayView.scaling = DisplayView.Scaling(rawValue: state.scaling) ?? .fit
         syncedAudio.volume = state.volume
-        syncedAudio.setEnabled(!state.cleanView)
+        // The capture card delivers sound ~80–100 ms after its picture, later than frame gen shows the picture, so the best
+        // sync is to play audio the moment it arrives. The preview output does that in every mode; the synced player stays off.
+        syncedAudio.setEnabled(false)
         post.deband = state.deband
+        streamCleanup.level = max(0, min(3, state.cleanup))
+        streamCleanup.antiFlicker = state.antiFlicker
+        cleanupAutoBinding = CleanupAuto.bind(state) { [weak self] kind in self?.sourceKindChanged(kind) }
         post.contrast = Float(state.contrast)
         post.saturation = Float(state.saturation)
         autoLevels = state.autoLevels
@@ -180,6 +193,7 @@ final class Pipeline: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate, AV
         displayView.fillAmount = CGFloat(state.fillAmount)
         replay.seconds = state.replaySeconds
         replay.enabled = state.replayEnabled
+        vlog("replay: enabled=\(state.replayEnabled) seconds=\(state.replaySeconds)")
         display.onShown = { [weak self] pb, pts, isReal in
             guard let self else { return }
             if self.recorder.isRecording { self.recorder.appendVideo(pb, pts: pts) }   // clips: exactly what is shown
@@ -196,6 +210,10 @@ final class Pipeline: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate, AV
         state.zoneEditor.onCommit = { [weak self] _ in self?.updateHUD() }
         generator.strictness = Self.strictness(state.artifactGuard)
         updateHUD()
+        colorPolicy = ColorPolicy(console: state.consoleProfile, hdrMode: state.hdrMode, colorRange: state.colorRange)
+        signal.consoleProfile = state.consoleProfile
+        userContrast = Float(state.contrast)
+        display.colorStage = colorStage
     }
 
     // MARK: Lifecycle
@@ -214,14 +232,15 @@ final class Pipeline: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate, AV
         case .notDetermined:
             AVCaptureDevice.requestAccess(for: .video) { ok in
                 DispatchQueue.main.async {
-                    if ok { self.configureSession() } else { self.state.statusMessage = "Camera access was denied.\nAllow it in System Settings → Privacy & Security → Camera." }
+                    if ok { self.configureSession() } else { self.state.statusMessage = "Camera access was denied.\nAllow it in System Settings › Privacy & Security › Camera." }
                 }
             }
         default:
-            state.statusMessage = "Camera access is off for Flux.\nAllow it in System Settings → Privacy & Security → Camera."
+            state.statusMessage = "Camera access is off for Flux.\nAllow it in System Settings › Privacy & Security › Camera."
         }
         startStatsTimer()
         startPerformanceServices()
+        attachSources()
         updateDisplayHz()
         NotificationCenter.default.addObserver(forName: NSApplication.didChangeScreenParametersNotification, object: nil, queue: .main) { [weak self] _ in self?.updateDisplayHz() }
         NotificationCenter.default.addObserver(forName: NSWindow.didChangeScreenNotification, object: nil, queue: .main) { [weak self] _ in self?.updateDisplayHz() }
@@ -285,7 +304,7 @@ final class Pipeline: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate, AV
             let backoff = min(15.0, 0.5 * pow(2.0, Double(self.consecutiveRestarts)))
             self.sessionQueue.asyncAfter(deadline: .now() + backoff) {
                 self.sessionRestartPending = false
-                guard self.videoInput != nil else { return }                 // unplugged: reconnect handles it
+                guard self.videoInput != nil, !self.sources.isScreenActive else { return }   // unplugged / window source: not now
                 if self.session.isRunning { self.consecutiveRestarts = 0; return }
                 self.session.startRunning()
                 self.sessionRestarts += 1
@@ -312,8 +331,8 @@ final class Pipeline: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate, AV
         applyPerf()
         queue.async { self.thermalCritical = (level == 2); self.resetStream() }
         if level > 0 {
-            state.statusMessage = level == 2 ? "Your Mac is very hot — frame gen capped at 2× until it cools down."
-                                             : "Your Mac is hot — using lighter frame gen until it cools down."
+            state.statusMessage = level == 2 ? "Your Mac is very hot. Frame gen is limited to 2× until it cools down."
+                                             : "Your Mac is hot. Using lighter frame gen until it cools down."
         }
     }
 
@@ -357,7 +376,7 @@ final class Pipeline: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate, AV
             kCVPixelBufferMetalCompatibilityKey as String: true,
         ]
         videoOutput.setSampleBufferDelegate(self, queue: queue)
-        audioPreview.volume = state.cleanView ? state.volume : 0
+        audioPreview.volume = state.volume
 
         sessionQueue.async {
             self.session.beginConfiguration()
@@ -395,11 +414,11 @@ final class Pipeline: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate, AV
         state.videoDevices = videoDiscovery().map { DeviceOption(id: $0.uniqueID, name: $0.localizedName) }
         state.audioDevices = audioDiscovery().map { DeviceOption(id: $0.uniqueID, name: $0.localizedName) }
         if let id = state.selectedVideoID, !state.videoDevices.contains(where: { $0.id == id }) {
-            state.statusMessage = "Capture card disconnected — plug it back in and Flux will pick it up."
+            state.statusMessage = "Capture card disconnected. Plug it back in and Flux will reconnect."
             if !deviceLost {
-                // Like OBS: drop the dead input right away (a session holding a vanished device keeps raising
-                // runtime errors, and the reconnect below adds a fresh input anyway).
+                // Drop the dead input right away: a session holding a vanished device keeps raising runtime errors.
                 Log.event("capture card disconnected")
+                queue.async { self.signal.deviceAttached = false }
                 sessionQueue.async {
                     guard let old = self.videoInput else { return }
                     self.session.beginConfiguration()
@@ -426,6 +445,7 @@ final class Pipeline: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate, AV
 
     func selectVideoDevice(_ id: String) {
         guard !id.isEmpty, let device = AVCaptureDevice(uniqueID: id) else { return }
+        if sources.isScreenActive { state.selectedVideoID = id; return }   // card is off; selectCaptureCard() starts it
         vlog("select video \(device.localizedName)")
         state.selectedVideoID = id
         state.statusMessage = ""
@@ -470,12 +490,12 @@ final class Pipeline: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate, AV
             self.session.commitConfiguration()
             vlog("starting session")
             if !self.session.isRunning { self.session.startRunning() }
-            // Re-apply after the session starts: committing the session can reset the device's format/frame rate
-            // (that caused the 24 fps feed).
+            // Re-apply after the session starts: committing the session can reset the device's format and frame rate.
             try? self.applyFormat(index: best, on: device)
             vlog("session running=\(self.session.isRunning)")
             let clock = self.session.synchronizationClock
             self.queue.async {
+                self.signal.deviceSelected(now: CACurrentMediaTime())
                 self.resetStream()
                 self.display.start(clock: clock, delaySeconds: self.targetDelay())
                 self.appliedDelay = self.display.delaySeconds
@@ -567,16 +587,18 @@ final class Pipeline: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate, AV
         }
     }
 
-    private var previewWanted = false          // session-queue confined: only Direct mode plays the preview output
+    private var previewWanted = true           // session-queue confined: the preview output plays game audio in every mode
     /// Call on sessionQueue. A muted preview output still renders audio; switch its connection off when unused.
     private func applyPreviewEnabled() {
         for c in audioPreview.connections where c.isEnabled != previewWanted { c.isEnabled = previewWanted }
+        vlog("audio preview: \(audioPreview.connections.count) connection(s), enabled=\(audioPreview.connections.map { $0.isEnabled }), volume \(audioPreview.volume), device \(audioPreview.outputDeviceUniqueID ?? "default")")
     }
 
     func setVolume(_ v: Float) {
         state.volume = v
-        audioPreview.volume = state.cleanView ? v : 0
+        audioPreview.volume = v
         syncedAudio.volume = v
+        fileSource?.volume = v
     }
 
     // MARK: Settings
@@ -586,6 +608,8 @@ final class Pipeline: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate, AV
         let hz = Double(screen?.maximumFramesPerSecond ?? 60)
         vlog("display refresh \(hz) Hz")
         queue.async { self.displayHz = hz }
+        let edr = (screen?.maximumPotentialExtendedDynamicRangeColorComponentValue ?? 1) > 1.0
+        queue.async { if self.edrAvailable != edr { self.edrAvailable = edr; vlog("display EDR \(edr)"); self.applyColorPolicy(reason: "screen") } }
     }
 
     func setFrameGen(_ m: FrameGenMode) {
@@ -621,7 +645,7 @@ final class Pipeline: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate, AV
     }
 
     func setCaptureFPS(_ fps: Int) {
-        // capture=0 (or garbage) made frameInterval infinite → Int(.infinity) trap in `mult`.
+        // A rate of 0 would make frameInterval infinite and trap in `mult`.
         guard fps >= 1 && fps <= 480 else { vlog("setCaptureFPS: ignoring \(fps)"); return }
         state.captureFPS = fps
         guard let device = videoDevice, let idx = state.selectedFormat else { return }
@@ -651,13 +675,13 @@ final class Pipeline: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate, AV
         state.autoLevels = on; UserDefaults.standard.set(on, forKey: "autoLevels")
         queue.async {
             self.autoLevels = on
-            if !on { self.post.black = 16 / 255; self.post.white = 235 / 255; self.levelBlack = -1 }
+            if !on { let n = self.colorDecision.nominalLevels(self.signal.format); self.post.black = n.black; self.post.white = n.white; self.levelBlack = -1 }
         }
     }
 
     func setContrast(_ v: Double) {
         state.contrast = v; UserDefaults.standard.set(v, forKey: "contrast")
-        queue.async { self.post.contrast = Float(v) }
+        queue.async { self.userContrast = Float(v); self.post.contrast = self.colorDecision.hdr ? 1 : Float(v) }
     }
 
     func setSaturation(_ v: Double) {
@@ -763,8 +787,8 @@ final class Pipeline: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate, AV
             let q = ultra ? 0.9 : 0.98
             let realNeed = ultra ? (pick(lagRecent, q) ?? lagPeakMs) + 1 : lagPeakMs + bufferMs
             let genNeed = (pick(genLagRecent, q) ?? 0) - stepMs + (ultra ? 1 : 2)
-            // If generation is too slow, don't drag the real frames' delay up with it — late predictions are dropped.
-            return max(realNeed, ultra ? min(genNeed, realNeed + 10) : genNeed) / 1000.0
+            // If generation is too slow, don't raise the real frames' delay with it; late predictions are dropped.
+            return (max(realNeed, ultra ? min(genNeed, realNeed + 10) : genNeed) + lossMarginMs) / 1000.0
         }
         // The first generated frame sits (1 - 1/n) of a frame before the real one, and can only be shown
         // once generation has finished: delay >= that gap + measured capture→done latency (+ user buffer).
@@ -782,6 +806,21 @@ final class Pipeline: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate, AV
         }
     }
 
+    /// Extra delay (ms) in Low lag / Ultra while generated frames arrive too late to be shown. Grows while frames are being
+    /// lost and shrinks again after 3 s without losses.
+    private var lossMarginMs: Double = 0
+    private var lossCleanSince = CACurrentMediaTime()
+    private func updateLossMargin(generated: Int, lost: Int) {
+        guard lowLagActive else { lossMarginMs = 0; return }
+        let total = generated + lost
+        if total > 4 && Double(lost) / Double(total) > 0.02 {
+            lossMarginMs = min(8, lossMarginMs + 1.5); lossCleanSince = CACurrentMediaTime()
+            updateDelayIfNeeded()
+        } else if lost == 0 && CACurrentMediaTime() - lossCleanSince > 3 && lossMarginMs > 0 {
+            lossMarginMs = max(0, lossMarginMs - 0.5); lossCleanSince = CACurrentMediaTime() - 2.5
+        }
+    }
+
     private var warmupFrames = 0
     private func noteLag(_ lag: Double) {
         guard lag > 0 && lag < 300 else { return }
@@ -793,9 +832,8 @@ final class Pipeline: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate, AV
     }
 
     private func resetStream() {
-        // In-flight generator work belongs to the old stream: ignore its callback (it used to re-set lastShown and
-        // kick `pending` for the new mode) and don't wait for it — a hung request left busy=true forever,
-        // which froze Smooth/40 modes (every frame parked in `pending`).
+        // In-flight generator work belongs to the old stream: its callback is ignored and we don't wait for it, so a hung
+        // request can't leave `busy` set forever.
         genToken &+= 1
         lastResetAt = CACurrentMediaTime()
         busy = false; busySince = 0
@@ -816,15 +854,28 @@ final class Pipeline: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate, AV
     }
 
     func captureOutput(_ output: AVCaptureOutput, didOutput sampleBuffer: CMSampleBuffer, from connection: AVCaptureConnection) {
+        if fileGate.on { return }           // a video file owns the pipeline; the card is detached (in-flight leftovers)
         if output === audioData {
             recorder.appendAudio(sampleBuffer); replay.appendAudio(sampleBuffer)
-            if !clean { syncedAudio.enqueue(sampleBuffer) }
             return
         }
+        if sources.isScreenActive { return }          // a window/display is the source: ignore stray card frames
+        handleVideoSample(sampleBuffer)
+    }
+
+    /// One video frame from any source: the capture card (above) or ScreenCaptureKit (SourceManager). On `queue`.
+    func handleVideoSample(_ sampleBuffer: CMSampleBuffer) {
         guard let captured = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
         let pts = CMSampleBufferGetPresentationTimeStamp(sampleBuffer)
+        if fileGate.on { return }           // a video file owns the pipeline: drop card / window / display frames
+        handleVideoFrame(captured, pts)
+    }
+
+    /// One real video frame from any source, as a pixel buffer and timestamp. On `queue`.
+    func handleVideoFrame(_ captured: CVPixelBuffer, _ pts: CMTime) {
         if clean {
             lastCleanBuffer = captured
+            if signal.observe(captured, pts: pts, now: CACurrentMediaTime()) { applyColorPolicy(reason: "signal") }
             if recorder.isRecording { recorder.appendVideo(captured, pts: pts) }
             replay.appendVideo(captured, pts: pts)
             if let r = cleanRenderer {
@@ -839,7 +890,8 @@ final class Pipeline: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate, AV
                 p.contrast = post.contrast; p.saturation = post.saturation
                 p.sharpen = [0, 0.55, 1.0][max(0, min(2, cleanSharpen))]
                 r.params = p
-                r.submit(captured)
+                r.color = colorDecision
+                r.submit(streamCleanup.process(captured) ?? captured)     // stream cleanup; no-op (nil) when off
             }
             let arrival = CMTimeSubtract(display.clockNow, pts).seconds * 1000
             if arrival > -50 && arrival < 500 { statArrival += arrival; statArrivalN += 1 }
@@ -851,9 +903,10 @@ final class Pipeline: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate, AV
             return
         }
 
+        if signal.observe(captured, pts: pts, now: CACurrentMediaTime()) { applyColorPolicy(reason: "signal") }
         // Drop exact repeats so frame gen works on the game's real frames; measure black/white levels on the way.
         if skipRepeats || autoLevels {
-            // Sampled into a reused buffer (no per-frame array allocation) and compared with an unchecked loop.
+            // Sampled into a reused buffer: no allocation per frame.
             let ok = Self.signature(captured, into: &sigScratch)
             if skipRepeats && ok && lastSignature.count == sigScratch.count {
                 // Count samples that clearly changed; a repeated frame has (almost) none, even in dark scenes.
@@ -867,11 +920,11 @@ final class Pipeline: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate, AV
             }
             if ok { (lastSignature, sigScratch) = (sigScratch, lastSignature) } else { lastSignature.removeAll(keepingCapacity: true) }
             lastUniquePTS = pts
+            signal.noteUnique(pts)
             if autoLevels && ok { updateLevels(lastSignature) }
         }
-        // Copy out of the capture card's small buffer pool straight away so it never runs dry (that dropped frames).
-        let pb = copyOut(captured) ?? captured
-        if bench.isCollecting { bench.offer(pb, pts: pts) }
+        // Copy out of the capture card's small buffer pool straight away. If it runs dry, the card drops frames.
+        let pb = streamCleanup.process(captured) ?? copyOut(captured) ?? captured   // cleanup output is our own pool buffer too
         statInput += 1
         let arrival = CMTimeSubtract(display.clockNow, pts).seconds * 1000
         if arrival > -50 && arrival < 500 { statArrival += arrival; statArrivalN += 1 }
@@ -923,8 +976,8 @@ final class Pipeline: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate, AV
         guard let prev, validGap else { return }
         let job = LowLagJob(prev: prev.pb, cur: pb, pts: pts, count: mult - 1, step: step, dur: dur, post: p, deferred: false)
         if busy {
-            // Don't drop the pair: start it as soon as the GPU is free. Keeps MetalInterpolator's pyramid reuse and
-            // temporal prior chain intact; predictions that would already be late are still skipped below.
+            // Don't drop the pair: start it as soon as the GPU is free. That keeps MetalInterpolator's pyramid reuse and temporal
+            // prior intact, and predictions that are already late are still skipped below.
             if lowLagPending != nil { statSkipped += 1 }      // overtaken by a newer frame → really skipped
             var j = job; j.deferred = true
             lowLagPending = j
@@ -978,23 +1031,21 @@ final class Pipeline: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate, AV
         }
     }
 
-    /// Low-lag / 40 fps generation failed for one frame: the real frame is already on screen, so just skip.
-    /// Rate-limited logging (it used to log every failed frame, 60×/s, flooding app.log), and after 30 failures in a
-    /// row fall back to the plain feed (the publishStats retry logic re-enables frame gen a few seconds later).
+    /// Low-lag or 40 fps generation failed for one frame. The real frame is already on screen, so skip it. After 30
+    /// failures in a row, fall back to the real frames only; retryGeneratorIfDue turns frame gen back on later.
     private func noteGenFailure(_ error: Error, path: String) {
         genFailStreak += 1; genFailTotal += 1
         if genFailTotal <= 5 || genFailTotal % 100 == 0 { vlog("\(path) gen error #\(genFailTotal): \(error)") }
         if genFailStreak >= 30 && generatorError == nil {
             generatorError = error.localizedDescription
             Log.event("\(path) frame gen failed \(genFailStreak)× in a row — plain feed for now")
-            let msg = "Frame gen paused (\(error.localizedDescription)). Showing the plain feed."
+            let msg = "Frame gen paused (\(error.localizedDescription)). Showing real frames only."
             DispatchQueue.main.async { self.state.statusMessage = msg }
         }
     }
 
-    /// The previous frame, if frame gen may use it with `pb`. Interpolating between frames of different size or
-    /// pixel format (the Xbox switched resolution/HDR, or the format menu changed) makes the GPU read the smaller
-    /// frame out of bounds and mixes stale pyramids: start over from this frame instead.
+    /// The previous frame, if frame gen may use it with `pb`. Mixing frames of different size or pixel format (the console
+    /// switched resolution or HDR) would make the GPU read out of bounds, so start over from this frame instead.
     private func usablePrev(for pb: CVPixelBuffer) -> (pb: CVPixelBuffer, pts: CMTime)? {
         guard let p = lastShown else { return nil }
         if CVPixelBufferGetWidth(p.pb) == CVPixelBufferGetWidth(pb) && CVPixelBufferGetHeight(p.pb) == CVPixelBufferGetHeight(pb)
@@ -1007,6 +1058,7 @@ final class Pipeline: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate, AV
 
     /// Track the source's real black and white levels (slowly, so scenes don't pump) and stretch them to full range.
     private func updateLevels(_ sig: [UInt8]) {
+        if colorDecision.hdr { return }                // HDR: SDR levels would clip PQ highlights
         var hist = [Int](repeating: 0, count: 256)
         for v in sig { hist[Int(v)] += 1 }
         func pct(_ f: Double) -> Double {
@@ -1018,8 +1070,9 @@ final class Pipeline: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate, AV
         if levelBlack < 0 { levelBlack = b; levelWhite = w }
         if b < levelBlack { levelBlack += (b - levelBlack) * 0.25 } else { levelBlack = min(b, levelBlack + 0.04) }
         if w > levelWhite { levelWhite += (w - levelWhite) * 0.25 } else { levelWhite = max(w, levelWhite - 0.04) }
-        let black = min(max(levelBlack, 16), 60)
-        let white = min(max(levelWhite, 205), 235)
+        let lim = colorDecision.levelLimits(signal.format)   // full-range data may reach 0 / 255
+        let black = min(max(levelBlack, lim.blackMin), lim.blackMax)
+        let white = min(max(levelWhite, lim.whiteMin), lim.whiteMax)
         post.black = Float(black / 255.0)
         post.white = Float(white / 255.0)
         levelCounter += 1
@@ -1038,8 +1091,7 @@ final class Pipeline: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate, AV
         let h = planar ? CVPixelBufferGetHeightOfPlane(pb, 0) : CVPixelBufferGetHeight(pb)
         let stride = planar ? CVPixelBufferGetBytesPerRowOfPlane(pb, 0) : CVPixelBufferGetBytesPerRow(pb)
         guard w > 0, h > 0, stride > 0 else { return false }
-        // Bytes per sample from the real row size, not an assumed 4: native packed 4:2:2 ('2vuy'/'yuvs', 2 B/px)
-        // read past the end of the buffer with the old fixed bpp of 4; 10-bit planar ('x420') has 2 B/sample.
+        // Bytes per sample from the real row size: packed 4:2:2 ('2vuy'/'yuvs') and 10-bit planar ('x420') have 2, BGRA 4.
         let bpp = max(1, min(4, stride / w))
         let yuvs = CVPixelBufferGetPixelFormatType(pb) == kCVPixelFormatType_422YpCbCr8_yuvs
         let lumaOffset = (bpp == 1 || yuvs) ? 0 : 1        // BGRA → G, 2vuy → Y, 16-bit LE → high byte
@@ -1107,8 +1159,8 @@ final class Pipeline: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate, AV
     // MARK: 40 fps mode
     private var gridAnchor = CMTime.invalid
 
-    /// Evenly paced 40 fps (every 3rd ProMotion refresh): each output instant on a 25 ms grid is shown either as the
-    /// real frame (when it lands on one) or as a frame interpolated at exactly that instant. Max-quality smooth path.
+    /// Evenly paced 40 fps: each output instant on a 25 ms grid (every 3rd refresh at 120 Hz) is shown either as the real
+    /// frame, when it lands on one, or as a frame interpolated at exactly that instant.
     private func process40(_ pb: CVPixelBuffer, _ pts: CMTime) {
         let period = 1.0 / 40.0
         guard let prev = usablePrev(for: pb) else {
@@ -1178,7 +1230,7 @@ final class Pipeline: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate, AV
         }
     }
 
-    // MARK: Clean viewer
+    // MARK: Direct view
     private var clean = false
     private var resumedMode = false
     let recorder = Recorder()
@@ -1189,8 +1241,8 @@ final class Pipeline: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate, AV
     private var formatBeforeClean: Int?
     private var lastCleanBuffer: CVPixelBuffer?
 
-    // MARK: Clean-viewer resolution: always the card's high-speed format variant (measured: 1080p ~11 ms,
-    // 1440p ~15 ms, 4K60 ~27 ms vs 13–20 ms for the standard variants).
+    // MARK: Direct view resolution
+    // Uses the card's high-speed format variant, which delivers frames sooner than the standard one.
     static let cleanSizes: [(Int32, Int32)] = [(1920, 1080), (2560, 1440), (3840, 2160)]
     private func fastestFormatIndex(width: Int32, height: Int32) -> Int? {
         guard let d = videoDevice else { return nil }
@@ -1213,11 +1265,13 @@ final class Pipeline: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate, AV
         }
     }
 
-    // MARK: Direct-mode latency probe: measure 60 vs 120 fps capture and keep whichever arrives sooner.
-    // (A 120 Hz Xbox signal captured at 120 arrives much sooner; a 60 Hz signal captured at 120 arrives later.)
+    // MARK: Direct view latency probe
+    // Measures 60 and 120 fps capture and keeps whichever arrives sooner. A 120 Hz signal arrives sooner at 120, a 60 Hz
+    // signal at 60.
     private var probePhase = 0              // 0 idle, 1 measuring 60, 2 measuring 120
     private var probeSum = 0.0, probeN = 0, probeStart = CACurrentMediaTime(), probe60 = 0.0
     private func startLatencyProbe() {
+        guard !sources.isScreenActive else { return }
         guard let dev = videoDevice, let idx = state.selectedFormat, idx < dev.formats.count else { return }
         let can120 = dev.formats[idx].videoSupportedFrameRateRanges.contains { $0.maxFrameRate >= 119 }
         setCaptureFPS(60)
@@ -1253,8 +1307,8 @@ final class Pipeline: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate, AV
 
     // MARK: Screenshot / recording
     func takeScreenshot() {
-        // lastCleanBuffer / display.lastBuffer are written on `queue` for every frame: reading them from main raced
-        // the retain/release of the old buffer (use-after-free crash). Read them on `queue`.
+        // Both buffers are replaced on `queue` for every frame. Reading them from main would race the release of the old
+        // buffer, so read them on `queue`.
         let cleanView = state.cleanView
         queue.async {
             let buf: CVPixelBuffer? = cleanView ? self.lastCleanBuffer : self.display.lastBuffer
@@ -1267,7 +1321,8 @@ final class Pipeline: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate, AV
         }
     }
 
-    /// One-tap setups. 0 competitive (clean 1080p), 1 smooth (auto 4× ultra), 2 cinematic (2× smooth strict max), 3 max-detail clean 4K.
+    /// Presets: 0 Competitive (Direct 1080p), 1 Smooth (Auto, Ultra latency), 2 Cinematic (2×, Smooth latency, Strict, Max),
+    /// 3 Max detail (Direct 4K).
     private var applyingPreset = false
     /// Any manual change means we're no longer on a preset.
     private func manualChange() {
@@ -1288,14 +1343,14 @@ final class Pipeline: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate, AV
         default:
             setCleanView(false); setEngine(0); setFrameGen(.auto); setLatencyMode(2); setPerfMode(0); setArtifactGuard(1)
         }
-        state.statusMessage = ["Competitive: Direct at 1080p, lowest delay", "Smooth: Auto frame gen, Ultra latency",
-                               "Cinematic: 2×, Smooth, Max quality", "Max detail: Direct at 4K"][max(0, min(3, id))]
+        state.statusMessage = ["Competitive: Direct at 1080p, lowest delay", "Smooth: Auto frame gen, Ultra latency mode",
+                               "Cinematic: 2× frame gen, Smooth latency mode", "Max detail: Direct at 4K"][max(0, min(3, id))]
     }
 
     func setReplayEnabled(_ on: Bool) { state.replayEnabled = on; UserDefaults.standard.set(on, forKey: "replayEnabled"); replay.enabled = on }
     func setReplaySeconds(_ s: Int) { state.replaySeconds = s; UserDefaults.standard.set(s, forKey: "replaySeconds"); replay.seconds = s }
     func saveReplay() {
-        guard state.replayEnabled else { state.statusMessage = "Instant replay is off — turn it on in Settings › Play."; return }
+        guard state.replayEnabled else { state.statusMessage = "Instant replay is off. Turn it on in Settings › Play."; return }
         state.statusMessage = "Saving the last \(state.replaySeconds) seconds…"
         replay.save { [weak self] u in
             self?.state.statusMessage = u != nil ? "Replay saved to Movies › Flux" : "Nothing to save yet."
@@ -1310,18 +1365,17 @@ final class Pipeline: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate, AV
             }
             return
         }
-        // Frame buffers are owned by `queue` and audioInput by the session queue: read each on its own queue
-        // (reading them from main raced their writers), then start on main.
+        // Frame buffers belong to `queue` and audioInput to the session queue: read each there, then start on main.
         let cleanView = state.cleanView
         let fps = state.stats.outFps > 1 ? state.stats.outFps : 60
         queue.async {
             let buf: CVPixelBuffer? = cleanView ? self.lastCleanBuffer : self.display.lastBuffer
             let size = buf.map { (CVPixelBufferGetWidth($0), CVPixelBufferGetHeight($0)) }
             self.sessionQueue.async {
-                let withAudio = self.audioInput != nil
+                let withAudio = self.audioInput != nil || (self.sources.isScreenActive && self.sources.captureAudio)
                 DispatchQueue.main.async {
                     guard !self.recorder.isRecording else { return }          // double tap while we were looking
-                    guard let (w, h) = size else { self.state.statusMessage = "No video yet — can't record."; return }
+                    guard let (w, h) = size else { self.state.statusMessage = "No picture to record yet."; return }
                     do {
                         _ = try self.recorder.start(width: w, height: h, fps: fps, withAudio: withAudio)
                         self.state.recording = true; self.state.recordStart = Date()
@@ -1346,9 +1400,8 @@ final class Pipeline: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate, AV
     func setCleanView(_ on: Bool) {
         guard on != state.cleanView else { return }
         UserDefaults.standard.set(on, forKey: "lastDirect")
-        syncedAudio.setEnabled(!on)
-        audioPreview.volume = on ? state.volume : 0      // Direct: instant preview audio, zero added delay
-        sessionQueue.async { self.previewWanted = on; self.applyPreviewEnabled() }
+        audioPreview.volume = state.volume              // instant preview audio in every mode
+        sessionQueue.async { self.previewWanted = true; self.applyPreviewEnabled() }
         manualChange()
         state.cleanView = on
         if on {
@@ -1365,7 +1418,7 @@ final class Pipeline: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate, AV
         } else {
             displayView.setPreview(on ? session : nil)     // fallback: Apple's preview layer
         }
-        // Clean mode always uses the card's native 60 fps: forcing 120 made the card buffer and arrive later.
+        // Start at 60 fps; the latency probe switches to 120 if frames arrive sooner that way.
         if on && state.captureFPS != 60 { setCaptureFPS(60) }
         queue.async {
             self.clean = on
@@ -1379,7 +1432,7 @@ final class Pipeline: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate, AV
         if mode == .fps40 && generatorError == nil && generator.engine != .apple {
             if generator.engine == .metalFX {      // MetalFX can only make midpoints → use the GPU engine for 40
                 generator.engine = .metal
-                DispatchQueue.main.async { self.state.engine = 0; self.state.statusMessage = "40 uses the GPU engine (MetalFX only makes midpoint frames)." }
+                DispatchQueue.main.async { self.state.engine = 0; self.state.statusMessage = "The 40 fps mode doesn't work with MetalFX, so Flux switched to the GPU engine." }
             }
             process40(pb, pts); return
         }
@@ -1447,7 +1500,7 @@ final class Pipeline: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate, AV
                 if let fe = error as? FrameGenError, case .unsupported = fe { self.generatorRetries = 3 }
                 self.display.enqueue(pb, pts: pts, duration: CMTime(seconds: self.frameInterval, preferredTimescale: 1_000_000))
                 self.lastShown = (pb, pts)
-                let msg = "Frame gen stopped (\(error.localizedDescription)). Showing the plain feed."
+                let msg = "Frame gen stopped (\(error.localizedDescription)). Showing real frames only."
                 DispatchQueue.main.async { self.state.statusMessage = msg }
             }
 
@@ -1457,6 +1510,142 @@ final class Pipeline: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate, AV
                 self.process(next.pb, next.pts)
             }
         }
+    }
+
+    // MARK: Stream cleanup
+
+    /// Deblock / denoise pre-filter for compressed sources. Configured and used on `queue`.
+    let streamCleanup = StreamCleanup()
+    private var cleanupAutoBinding: AnyObject?
+    private var fileLooksCompressed = false          // main: Auto-cleanup verdict for the open file (bitrate)
+
+    func setCleanup(_ level: Int) {
+        let l = max(0, min(3, level))
+        state.cleanup = l; UserDefaults.standard.set(l, forKey: "cleanup")
+        queue.async { self.streamCleanup.level = l }
+    }
+
+    func setAntiFlicker(_ on: Bool) {
+        state.antiFlicker = on; UserDefaults.standard.set(on, forKey: "antiFlicker")
+        queue.async { self.streamCleanup.antiFlicker = on }
+    }
+
+    /// Main thread. Auto cleanup = Light for window / display capture and low-bitrate files, Off for the card.
+    private func sourceKindChanged(_ kind: SourceKind) {
+        let compressed = kind == .window || kind == .display || (kind == .file && fileLooksCompressed)
+        queue.async { self.streamCleanup.autoCompressed = compressed; self.streamCleanup.invalidateHistory() }
+    }
+
+    // MARK: Video file source
+
+    private var fileSource: FileSource?              // main
+    private let fileGate = FileSourceGate()          // read on the capture / audio delegate queues
+    private var fileRestore: (video: String?, audio: String?, kind: SourceKind)?   // main: what to go back to
+    private var fileLoop = true                      // main
+    /// True while a video file feeds the pipeline (the card's inputs are detached and anything in flight is dropped).
+    var isPlayingFile: Bool { fileGate.on }
+
+    func setFileLoop(_ on: Bool) { fileLoop = on; fileSource?.loop = on }
+
+    /// Plays a local video file through the pipeline. The capture card's inputs are detached while it plays and re-attached
+    /// by closeVideoFile().
+    func openVideoFile(_ url: URL) {
+        guard Thread.isMainThread else { DispatchQueue.main.async { self.openVideoFile(url) }; return }
+        guard FileManager.default.isReadableFile(atPath: url.path) else {
+            state.statusMessage = "Can't open \(url.lastPathComponent). The file is missing or can't be read."
+            vlog("file: can't read \(url.path)")
+            return
+        }
+        if let old = fileSource {
+            old.stop(); fileSource = nil                 // switching files: everything else stays as it is
+        } else {
+            fileRestore = (state.selectedVideoID, state.selectedAudioID, state.sourceKind)
+            fileGate.on = true                           // from here card and window/display frames are dropped
+            if !sources.isScreenActive {
+                // The card is the live source: stop it and detach its inputs, so the session-restart and hot-plug logic can't bring
+                // it back while the file plays. With a window/display source the card is already stopped; that stream keeps running
+                // and handleVideoSample drops its frames.
+                sessionQueue.async {
+                    self.session.beginConfiguration()
+                    if let v = self.videoInput { self.session.removeInput(v); self.videoInput = nil }
+                    if let a = self.audioInput { self.session.removeInput(a); self.audioInput = nil }
+                    self.session.commitConfiguration()
+                    if self.session.isRunning { self.session.stopRunning() }
+                    vlog("file: capture card stopped, inputs detached")
+                }
+            }
+        }
+        let src = FileSource(url: url, deliverOn: queue) { [weak self] source, pb, pts in
+            self?.fileFrame(source, pb, pts)
+        }
+        src.loop = fileLoop
+        src.volume = state.volume
+        src.onMessage = { [weak self] m in self?.state.statusMessage = m }
+        fileSource = src
+        fileLooksCompressed = false
+        state.filePath = url.path
+        state.sourceKind = .file
+        state.statusMessage = "Playing \(url.lastPathComponent)"
+        queue.async {
+            self.probePhase = 0                          // no Direct-mode 60/120 fps probe on a file
+            self.lastSignature = []
+            self.streamCleanup.invalidateHistory()
+            self.resetStream()
+            // FileSource stamps frames on the host clock.
+            self.display.start(clock: CMClockGetHostTimeClock(), delaySeconds: self.targetDelay())
+            self.appliedDelay = self.display.delaySeconds
+            src.lead = self.clean ? 0 : max(0, self.appliedDelay)
+        }
+        src.start()
+        Task { [weak self] in
+            let info = await FileSource.inspect(url)
+            DispatchQueue.main.async {
+                guard let self, self.fileSource === src else { return }
+                if let info {
+                    vlog(String(format: "file: %@ %dx%d %.2f fps %@ bpp %.3f → auto cleanup %@", url.lastPathComponent,
+                                info.width, info.height, info.fps, info.codec, info.bitsPerPixel ?? -1,
+                                info.looksCompressed ? "light" : "off"))
+                    self.fileLooksCompressed = info.looksCompressed
+                    self.sourceKindChanged(.file)
+                } else {
+                    self.state.statusMessage = "\(url.lastPathComponent) has no playable video track."
+                    self.closeVideoFile()
+                }
+            }
+        }
+    }
+
+    /// Stops the file and hands the pipeline back to the source that was active before it.
+    func closeVideoFile() {
+        guard Thread.isMainThread else { DispatchQueue.main.async { self.closeVideoFile() }; return }
+        guard let src = fileSource else { return }
+        src.stop(); fileSource = nil
+        fileGate.on = false
+        state.filePath = nil
+        let restore = fileRestore; fileRestore = nil
+        queue.async { self.streamCleanup.invalidateHistory(); self.resetStream() }
+        if sources.isScreenActive {
+            // A window/display source is (still, or newly) active: its frames flow again now that the gate is off;
+            // the display already runs on the host clock. The card stays stopped.
+            if state.sourceKind == .file {
+                let k = restore?.kind ?? .window
+                state.sourceKind = k == .captureCard ? .window : k
+            }
+        } else {
+            state.sourceKind = .captureCard
+            if let id = restore?.video ?? state.selectedVideoID {
+                selectVideoDevice(id)                    // re-attaches the card, restarts session + display clock
+                if let r = restore { selectAudioDevice(r.audio) }
+            }
+        }
+        vlog("file: closed → \(state.sourceKind)")
+    }
+
+    /// File frames enter the normal frame path here (on `queue`), exactly like the card's.
+    private func fileFrame(_ source: FileSource, _ pb: CVPixelBuffer, _ pts: CMTime) {
+        guard fileGate.on, !source.isStopped else { return }
+        source.lead = clean ? 0 : max(0, appliedDelay)   // pick-up lead = display delay → picture meets AVPlayer's audio
+        handleVideoFrame(pb, pts)
     }
 
     // MARK: Stats
@@ -1515,8 +1704,7 @@ final class Pipeline: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate, AV
         // go back to Max once there's room again (30 fps games). Needs ~2 s of evidence either way.
         if !clean && mode != .off && statProcCount > 3 {
             let budget = frameInterval * 1000
-            // Ultra: Max mode (~2× GPU time) only while generation doesn't set the display delay. With a low input rate the
-            // frame budget alone always allowed it, which pushed predictions late and the delay up.
+            // Ultra: use Max mode (~2× GPU time) only while generation doesn't set the display delay.
             let lat = ultraGenHeadroom()
             if generator.highPerformance && (avg > budget * 0.85 || statSkipped > 4 || lat.over) {
                 throttleTicks += 1
@@ -1543,9 +1731,11 @@ final class Pipeline: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate, AV
             String(format: "in   %5.1f fps  %@", inFps, statSize),
             String(format: "out  %5.1f fps  %@", outFps, statOutSize),
             String(format: "gen  %@ @%d%%%@   %4.1f ms avg / %4.1f max", modeText, Int(generator.scale * 100), upscale ? " + 2× SR" : "", avg, statProcMax),
-            String(format: "delay %3.0f ms   late %d   skipped %d   repeats %d   superseded %d   predLate %d", appliedDelay * 1000, display.late, statSkipped, statRepeats, display.superseded, statLateSkipped),
+            String(format: "delay %3.0f ms   late %d   skipped %d   repeats %d   superseded %d   predLate %d   rejOld %d   margin %.1f", appliedDelay * 1000, display.late, statSkipped, statRepeats, display.superseded, statLateSkipped, display.rejectedOld, lossMarginMs),
         ]
         let shownDelay = clean ? (statArrivalN > 0 ? statArrival / Double(statArrivalN) : 0) : appliedDelay * 1000
+        if let s = sources.statsLine(arrivalMs: statArrivalN > 0 ? statArrival / Double(statArrivalN) : -1,
+                                     presentDelayMs: clean ? -1 : appliedDelay * 1000) { lines.append(s) }
         if statArrivalN > 0 {
             let tl = GPUTimeline.shared.drain()
             lines.append(String(format: "arrival %4.1f ms after capture   lagPeak %4.1f   gpu %4.1f (excl %4.1f, overlap %3.1f; post %3.1f×%d, copy %3.2f×%d)   queue %4.1f   gpuNormal %4.1f gpuMax %4.1f",
@@ -1555,9 +1745,14 @@ final class Pipeline: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate, AV
                                 statProcCount > 0 ? statQueueTotal / Double(statProcCount) : 0, gpuModeEMA[0], gpuModeEMA[1]))
         }
         statArrival = 0; statArrivalN = 0
-        lines.append(String(format: "audio shift %.0f ms need %.0f ms drift %.1f ms resyncs %d", syncedAudio.audioShiftMs, syncedAudio.requiredDelayMs, syncedAudio.lastDriftMs, syncedAudio.resyncs))
+        let al = syncedAudio.takeLeadStats()
+        lines.append(String(format: "audio shift %.0f ms need %.0f ms drift %.1f ms resyncs %d enq %d drop %d lead min %.0f ms late %d vol %.2f", syncedAudio.audioShiftMs, syncedAudio.requiredDelayMs, syncedAudio.lastDriftMs, syncedAudio.resyncs, syncedAudio.enqueuedBuffers, syncedAudio.droppedBuffers, al.minLead.isFinite ? al.minLead : -1, al.late, syncedAudio.volume))
+        if let cl = streamCleanup.statsLine() { lines.append(cl) }
         let rs = resources.sample()
         lines.append(String(format: "res cpu %.0f%% mem %.0f MB thermal %@", rs.cpu, rs.memMB, rs.thermal))
+        let sigFps = Double(statInput + statRepeats) / dt
+        lines.append(signal.statsLine(colorDecision, fps: sigFps))
+        publishSignalInfo(fps: sigFps, now: now)
         if let e = generatorError { lines.append("! \(e)") }
         // Quantized to what the HUD prints (whole fps / ms, 0.1 ms gen) so an unchanged reading can be detected below.
         let snap = StatsSnapshot(signalFps: (Double(statInput + statRepeats) / dt).rounded(), inFps: inFps.rounded(), outFps: outFps.rounded(),
@@ -1572,13 +1767,122 @@ final class Pipeline: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate, AV
         if Int(now) % 4 == 0 { vlog((lines + [health]).joined(separator: " | ")) }
         Log.crumb(state: "\(modeText) | in \(Int(inFps)) out \(Int(outFps)) fps \(statSize)→\(statOutSize) | busy \(busy) pending \(pending != nil) err \(generatorError ?? "-") | \(health) | mem \(Int(rs.memMB)) MB \(rs.thermal)")
         statRepeats = 0
-        display.superseded = 0; statLateSkipped = 0
+        updateLossMargin(generated: max(0, display.enqueued - statInput), lost: statLateSkipped + display.rejectedOld)
+        display.superseded = 0; statLateSkipped = 0; display.rejectedOld = 0
         statInput = 0; display.enqueued = 0; display.late = 0; statSkipped = 0
         statProcTotal = 0; statProcCount = 0; statProcMax = 0
         statQueueTotal = 0
         if !Self.sameStats(snap, lastPublishedStats) {
             lastPublishedStats = snap
             DispatchQueue.main.async { self.state.stats = snap }
+        }
+    }
+
+    // MARK: Console, HDR and colour range
+
+    /// 0 Auto, 1 Xbox, 2 PS5. PS5 accepts HDR that arrives untagged; the others go by what the frames say.
+    func setConsoleProfile(_ p: Int) {
+        let v = max(0, min(2, p))
+        state.consoleProfile = v; UserDefaults.standard.set(v, forKey: "consoleProfile")
+        if v == 2 {
+            if state.hdrMode == 3 { setHDRMode(0) }
+            if state.colorRange != 0 { setColorRange(0) }
+        }
+        queue.async {
+            self.colorPolicy.console = v
+            self.signal.consoleProfile = v
+            self.signal.rate = SignalMonitor.RateProbe()        // re-check 120 Hz under the new profile
+            self.hdrHintShown = false
+            self.applyColorPolicy(reason: "console")
+        }
+    }
+
+    /// 0 Auto, 1 HDR on the XDR screen (EDR), 2 tone-map to SDR, 3 off (treat as SDR).
+    func setHDRMode(_ m: Int) {
+        let v = max(0, min(3, m))
+        state.hdrMode = v; UserDefaults.standard.set(v, forKey: "hdrMode")
+        queue.async { self.colorPolicy.hdrMode = v; self.applyColorPolicy(reason: "hdr mode") }
+    }
+
+    /// 0 Auto (from the pixel format), 1 Limited, 2 Full.
+    func setColorRange(_ r: Int) {
+        let v = max(0, min(2, r))
+        state.colorRange = v; UserDefaults.standard.set(v, forKey: "colorRange")
+        queue.async { self.colorPolicy.colorRange = v; self.applyColorPolicy(reason: "range") }
+    }
+
+    /// Queue. Re-resolves the colour decision; pushes it to the display stage, Direct view (per frame) and levels.
+    private func applyColorPolicy(reason: String) {
+        let d = colorPolicy.resolve(tags: signal.tags, suspectHDR: signal.suspectHDR, edrAvailable: edrAvailable)
+        colorStage.configure(d, captureFormat: signal.format)
+        guard d != colorDecision else { return }
+        let old = colorDecision
+        colorDecision = d
+        if d.hdr || !autoLevels || old.rangeOverride != d.rangeOverride || old.hdr != d.hdr {
+            let n = d.nominalLevels(signal.format)
+            post.black = n.black; post.white = n.white; levelBlack = -1
+        }
+        post.contrast = d.hdr ? 1 : userContrast
+        let edr = d.hdr && d.output == .edr
+        DispatchQueue.main.async { self.displayView.setHighDynamicRange(edr) }
+        vlog("colour (\(reason)): \(d.transfer.label) matrix \(d.matrix.label) → \(d.output.label), range \(["auto", "limited", "full"][d.rangeOverride]), source \(d.source), EDR screen \(edrAvailable)")
+        if d.source == "heuristic" && old.source != "heuristic" {
+            let msg = "HDR signal detected. \(edr ? "Showing it in HDR" : "Converting it to SDR"). You can change this in Settings › Source."
+            DispatchQueue.main.async { self.state.statusMessage = msg }
+        }
+    }
+
+    /// Queue, from publishStats: UI signal line, the no-picture tip, the HDR hint and the 120 Hz probe.
+    private func publishSignalInfo(fps: Double, now: Double) {
+        let screenSource = sources.isScreenActive          // window / display source: none of this is about the card
+        let info = screenSource ? "" : signal.signalInfo(colorDecision, fps: fps)
+        if info != lastSignalInfo { lastSignalInfo = info; DispatchQueue.main.async { self.state.signalInfo = info } }
+        if screenSource { return }
+        if let tip = signal.tick(now: now, framesThisTick: statInput + statRepeats) {
+            DispatchQueue.main.async { self.state.statusMessage = tip }
+        }
+        // Auto profile: only suggest (a dark SDR game can look like PQ). PS5 profile switches by itself.
+        if signal.suspectHDR && !hdrHintShown && colorDecision.transfer == .sdr && colorPolicy.hdrMode == 0 && colorPolicy.console == 0 {
+            hdrHintShown = true
+            DispatchQueue.main.async { self.state.statusMessage = "This looks like an HDR signal. For correct colours, set HDR to Convert in Settings › Source." }
+        }
+        rateProbeTick(now: now)
+    }
+
+    /// The card's format list can't say whether the console sends 120 Hz, so capture at 120 for a few seconds and look at
+    /// the gaps between unique frames in 1/120 s. Odd gaps only happen with a 120 Hz signal. Keep 120 when that's true and
+    /// frame gen can still at least double the frame rate on this display. Frame-gen modes only (Direct has its own probe),
+    /// and not for the Xbox profile.
+    private func rateProbeTick(now: Double) {
+        if signal.rate.phase == 1 || signal.rate.phase == 2 {
+            guard let verdict = signal.probeTick(now: now) else { return }
+            let gaps = signal.rate.gaps
+            let uniqueFps = gaps.isEmpty ? 0 : 120.0 / (Double(gaps.reduce(0, +)) / Double(gaps.count))
+            let keep = verdict == "120" && uniqueFps * 2 <= displayHz * 1.1
+            vlog(String(format: "120 Hz probe: verdict %@, unique %.0f fps on %.0f Hz → capture %d", verdict, uniqueFps, displayHz, keep ? 120 : 60))
+            DispatchQueue.main.async {
+                if keep { self.state.statusMessage = "120 Hz signal detected. Capturing at 120 fps." }
+                else { self.setCaptureFPS(60) }
+            }
+            return
+        }
+        guard !clean, skipRepeats, colorPolicy.console != 1, signal.hadPicture, !signal.black,
+              now - lastResetAt > 3, signal.width > 0 else { return }
+        let key = "\(signal.width)x\(signal.height)"
+        let r = signal.rate
+        let retry = r.verdict == "inconclusive" && now - r.lastFinished > 30 && r.attempts < 3
+        guard r.key != key || retry else { return }
+        signal.rate.key = key; signal.rate.phase = 3; signal.rate.verdict = "pending"
+        DispatchQueue.main.async {
+            guard !self.state.cleanView, self.state.captureFPS == 60, let dev = self.videoDevice,
+                  let idx = self.state.selectedFormat, idx < dev.formats.count,
+                  dev.formats[idx].videoSupportedFrameRateRanges.contains(where: { $0.maxFrameRate >= 119 }) else {
+                self.queue.async { self.signal.rate.verdict = "n/a" }
+                return
+            }
+            vlog("120 Hz probe: capturing at 120 for ~3.5 s (\(key))")
+            self.setCaptureFPS(120)
+            self.queue.async { self.signal.probeBegin(now: CACurrentMediaTime(), key: key) }
         }
     }
 
@@ -1618,7 +1922,7 @@ final class Pipeline: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate, AV
             generatorError = "display kept stalling"
             generatorErrorAt = now
             Log.event("watchdog: \(recentRecoveries.count) recoveries in 20 s — frame gen paused, plain feed")
-            DispatchQueue.main.async { self.state.statusMessage = "Frame gen paused after repeated stalls — showing the plain feed." }
+            DispatchQueue.main.async { self.state.statusMessage = "Frame gen paused after repeated stalls. Showing real frames only." }
         }
     }
 
@@ -1653,6 +1957,32 @@ final class Pipeline: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate, AV
         lastShown = nil
         generator.reset()
         updateDelayIfNeeded(force: true)
+    }
+
+    // MARK: Screen sources (window / display via ScreenCaptureKit)
+    let sources = SourceManager()
+    private func attachSources() {
+        sources.attach(state: state, displayView: displayView, videoQueue: queue, hooks: SourceManager.Hooks(
+            stopCard: { [weak self] in
+                guard let self else { return }
+                self.sessionQueue.async { if self.session.isRunning { self.session.stopRunning() } }
+            },
+            startCard: { [weak self] in
+                guard let self else { return }
+                if let id = self.state.selectedVideoID { self.selectVideoDevice(id) } else { self.refreshDeviceLists() }
+            },
+            screenClockStart: { [weak self] in
+                guard let self else { return }
+                self.queue.async {
+                    self.resetStream()
+                    self.display.start(clock: CMClockGetHostTimeClock(), delaySeconds: self.targetDelay())
+                    self.appliedDelay = self.display.delaySeconds
+                }
+            },
+            resetStream: { [weak self] in self?.queue.async { self?.resetStream() } },
+            video: { [weak self] sb in self?.handleVideoSample(sb) },
+            audio: { [weak self] sb in self?.recorder.appendAudio(sb); self?.replay.appendAudio(sb) }
+        ))
     }
 }
 

@@ -40,9 +40,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { true }
 
+    /// Clicking Flux in the Dock while the overlay is up brings the normal window back.
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        if state.overlayMode { pipeline.setOverlayMode(false); return false }
+        return true
+    }
+
     func applicationWillTerminate(_ notification: Notification) {
         Log.event("terminate")
-        pipeline?.recorder.finishBlocking(timeout: 3)     // quitting mid-recording used to leave an unplayable .mov
+        pipeline?.recorder.finishBlocking(timeout: 3)     // finish the file so a running recording stays playable
         pipeline?.stop()
     }
 
@@ -52,6 +58,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
             guard let self else { return event }
             if self.state.zoneEditor.editing { return event }
+            if self.window.firstResponder is NSText { return event }          // typing in a text field (source search)
+            if event.keyCode == 53, SourcePickerModel.shared.shown { SourcePickerModel.shared.close(); return nil }
             if event.modifierFlags.intersection([.command, .control, .option]).isEmpty,
                let key = event.charactersIgnoringModifiers?.lowercased() {
                 switch key {
@@ -68,6 +76,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 case ",": self.state.showSettings.toggle(); return nil
                 default: break
                 }
+            }
+            if event.keyCode == 53, self.state.overlayMode {                            // Esc leaves the window overlay
+                self.pipeline.setOverlayMode(false); return nil
             }
             if event.keyCode == 53, self.state.showHelp || self.state.showSettings {   // Esc closes overlays first
                 self.state.showHelp = false; self.state.showSettings = false; return nil

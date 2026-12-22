@@ -5,16 +5,14 @@ import CoreVideo
 import QuartzCore
 import VideoToolbox
 
-/// Frame generation using VideoToolbox's optical flow (VTOpticalFlowConfiguration — Apple's hardware/ANE-assisted flow)
-/// for motion, and a Metal warp kernel for the actual frame.
+/// Frame generation using VideoToolbox's optical flow (VTOpticalFlowConfiguration) for motion and a Metal warp kernel
+/// for the actual frame.
 ///
-/// From the SDK header (VTFrameProcessor_OpticalFlow.h): you give a source frame and the next frame and get back a
-/// VTFrameProcessorOpticalFlow holding a *forward* (source→next) and a *backward* (next→source) flow pixel buffer,
-/// allocated by us from `destinationPixelBufferAttributes`. The header doesn't document units/sign or flow resolution,
-/// so on the first use we calibrate with a synthetic 8-px shift and derive the scale and sign for each direction.
+/// The flow comes as a forward (source → next) and a backward (next → source) buffer. The SDK header doesn't document its
+/// units, sign or resolution, so on first use we calibrate with a synthetic 8-px shift.
 ///
-/// Supports interpolation (0 < t < 1, bidirectional, occlusion-aware) and extrapolation (t > 1, "low lag": warp the
-/// newest frame along the backward flow, forward/backward consistency as confidence).
+/// Supports interpolation (0 < t < 1, occlusion-aware) and extrapolation (t > 1): the newest frame warped along the
+/// backward flow, with forward/backward agreement as confidence.
 final class VTOpticalFlowEngine {
     private let device: MTLDevice
     private let queue: MTLCommandQueue

@@ -4,15 +4,12 @@ import CoreGraphics
 
 /// HUD protection mask for frame generation.
 ///
-/// HUD elements (text, icons, minimap frame, compass, health bars) sit at exactly the same screen position frame
-/// after frame, while the 3D world behind them moves. Per pixel we keep a persistent EMA of
-/// "unchanged between frames AND has edge detail AND the surroundings are moving". That rises fast (~0.2–0.3 s)
-/// for new HUD, holds while the camera is still (so static world edges never get *added* then), and decays within
-/// ~1–2 s once a pixel starts changing (HUD fades out / world moves through it). The result is thresholded,
-/// dilated (whole widgets get covered) and feathered, then user/preset zones are OR-ed in.
+/// HUD elements stay at the same screen position while the 3D world behind them moves. Each pixel keeps a running
+/// average of "unchanged between frames, has edge detail, and the surroundings are moving". It rises quickly for new HUD,
+/// holds while the camera is still, and decays once the pixel starts changing. The result is thresholded, dilated and
+/// feathered, then the user and preset zones are added.
 ///
-/// Output `mask`: half-res r16Float, 1.0 = protect (renderer should show the real frame there, no warping).
-/// Cost: roughly 30 texture taps/pixel for evidence + 26 for dilation + 25 for feathering ≈ <1 ms at 960×540.
+/// Output `mask`: half-res r16Float, 1.0 = protect (the renderer shows the real frame there).
 final class HUDMask {
     // MARK: Public
 
@@ -135,7 +132,7 @@ final class HUDMask {
     private var useA = true
     private var needsClear = true
 
-    // Layouts mirror the MSL structs exactly (all 4-byte scalars, no padding surprises).
+    // Layouts mirror the MSL structs exactly (all 4-byte scalars).
     private struct EvParams {
         var upRate: Float; var downRate: Float; var holdDecay: Float; var flatDecay: Float
         var staticThresh: Float; var changeThresh: Float; var edgeLo: Float; var edgeHi: Float

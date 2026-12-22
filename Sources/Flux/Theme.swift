@@ -1,15 +1,15 @@
 import SwiftUI
 
-/// "Sunset" theme: Vice-City-at-dusk palette, neon edges on dark glass, bold italic condensed type.
+/// Colours, type and panel styles.
 enum Theme {
-    // Palette (Leonida dusk): teal #7AB3C9 · periwinkle #7679B5 · mint #C1E1CD · lavender #9993C3 · navy #2B3F5A
+    // Palette: teal #7AB3C9 · periwinkle #7679B5 · mint #C1E1CD · lavender #9993C3 · navy #2B3F5A
     static let tealP = Color(red: 0x7A / 255.0, green: 0xB3 / 255.0, blue: 0xC9 / 255.0)
     static let periwinkle = Color(red: 0x76 / 255.0, green: 0x79 / 255.0, blue: 0xB5 / 255.0)
     static let mint = Color(red: 0xC1 / 255.0, green: 0xE1 / 255.0, blue: 0xCD / 255.0)
     static let lavender = Color(red: 0x99 / 255.0, green: 0x93 / 255.0, blue: 0xC3 / 255.0)
     static let navy = Color(red: 0x2B / 255.0, green: 0x3F / 255.0, blue: 0x5A / 255.0)
 
-    // Roles (names kept so the rest of the UI picks the palette up automatically)
+    // Roles
     static let pink = tealP            // accent: active icons, switches, highlights
     static let orange = lavender       // warning / no signal
     static let violet = periwinkle
@@ -33,7 +33,7 @@ enum Theme {
     static let panel = Color(red: 0x22 / 255.0, green: 0x33 / 255.0, blue: 0x4A / 255.0)   // deep navy glass
 }
 
-/// Dark glass panel with a neon gradient edge and a soft pink glow.
+/// Dark glass panel with a gradient edge and a soft glow.
 struct NeonPanel<S: InsettableShape>: ViewModifier {
     let shape: S
     var glow: Double = 0.35
@@ -48,6 +48,6 @@ struct NeonPanel<S: InsettableShape>: ViewModifier {
 
 extension View {
     func neonPanel<S: InsettableShape>(_ shape: S, glow: Double = 0.35) -> some View { modifier(NeonPanel(shape: shape, glow: glow)) }
-    /// Fill text/symbols with the sunset gradient.
+    /// Fill text/symbols with the logo gradient.
     func sunsetFill() -> some View { foregroundStyle(Theme.logo) }
 }
