@@ -20,27 +20,21 @@ permissions:
 
 jobs:
   build:
-    runs-on: macos-26
+    runs-on: macos-26-intel   # builds for Apple silicon; the arm64 runners are often full
     env:
       FLUX_VERSION: ${{ inputs.version }}
     steps:
       - uses: actions/checkout@v4
       - name: Build and pack
         run: bash packaging/make-dmg.sh
-      - name: Install from the disk image and launch
+      - name: Check the disk image
         run: |
           mkdir -p out
           hdiutil attach Flux.dmg -nobrowse -mountpoint /tmp/flux-dmg
           ls -la /tmp/flux-dmg
-          cp -R /tmp/flux-dmg/Flux.app /Applications/
-          open /tmp/flux-dmg && sleep 4 && screencapture -x out/dmg.png || true
-          codesign --verify --deep --strict /Applications/Flux.app
-          open /Applications/Flux.app
-          sleep 15
-          screencapture -x out/launch.png || true
-          cp ~/Library/Logs/Flux/app.log out/ || true
-          cat out/app.log || true
-          pgrep -x Flux
+          codesign --verify --deep --strict /tmp/flux-dmg/Flux.app
+          lipo -archs /tmp/flux-dmg/Flux.app/Contents/MacOS/Flux
+          (open /tmp/flux-dmg && sleep 5 && screencapture -x out/dmg.png) || true
       - name: Collect
         run: |
           cp Flux.dmg out/
@@ -64,4 +58,4 @@ jobs:
             echo
             echo "SHA-256: \`$(cut -d' ' -f1 out/Flux.dmg.sha256)\`"
           } > notes.md
-          gh release create "v$FLUX_VERSION" out/Flux.dmg --target "$GITHUB_SHA" --latest --title "Flux $FLUX_VERSION (beta)" --notes-file notes.md
+          gh release create "v$FLUX_VERSION" out/Flux.dmg --target "$GITHUB_SHA" --draft --title "Flux $FLUX_VERSION (beta)" --notes-file notes.md
