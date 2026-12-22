@@ -2,8 +2,8 @@
 # Builds Flux.app in this folder. Needs macOS 26 and Xcode 26 (or its command line tools).
 set -euo pipefail
 cd "$(dirname "$0")"
-swift build -c release
-BIN="$(swift build -c release --show-bin-path)/Flux"
+swift build -c release --arch arm64
+BIN="$(swift build -c release --arch arm64 --show-bin-path)/Flux"
 rm -rf Flux.app
 mkdir -p Flux.app/Contents/MacOS Flux.app/Contents/Resources
 cp "$BIN" Flux.app/Contents/MacOS/Flux
