@@ -1,0 +1,55 @@
+name: Build
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Version to release, e.g. 0.1.0 (leave empty to only build)"
+        required: false
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: macos-26
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build Flux.app
+        run: bash build.sh
+      - name: Launch check
+        run: |
+          mkdir -p out
+          ./Flux.app/Contents/MacOS/Flux > out/run.txt 2>&1 &
+          sleep 15
+          screencapture -x out/launch.png || true
+          cp ~/Library/Logs/Flux/app.log out/ || true
+          cat out/app.log || true
+          pgrep -x Flux
+          pkill -x Flux || true
+      - name: Zip
+        run: |
+          ditto -c -k --keepParent Flux.app out/Flux.zip
+          (cd out && shasum -a 256 Flux.zip | tee Flux.zip.sha256)
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: Flux
+          path: out/
+      - name: Release
+        if: github.event_name == 'workflow_dispatch' && inputs.version != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ inputs.version }}
+        run: |
+          {
+            echo "Early beta. Download **Flux.zip**, unzip it, and move Flux to Applications."
+            echo
+            echo "The app is not notarised by Apple yet, so macOS blocks the first launch. The README explains how to open it."
+            echo
+            echo "SHA-256: \`$(cut -d' ' -f1 out/Flux.zip.sha256)\`"
+          } > notes.md
+          gh release create "v$VERSION" out/Flux.zip out/Flux.zip.sha256 --target "$GITHUB_SHA" --prerelease --title "Flux $VERSION beta" --notes-file notes.md
