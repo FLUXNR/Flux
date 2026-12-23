@@ -7,8 +7,8 @@
 </p>
 <p align="center"><sub>Free. Needs an Apple silicon Mac with macOS 26 or later, and a capture card.</sub></p>
 
-<p align="center"><img src="docs/demo.webp" width="880" alt="The same drive twice. On top, 30 fps, the scenery moves in jumps. Below, with Flux at 120 fps, it glides."></p>
-<p align="center"><sub>The same 30 fps clip without and with Flux. Real output from an M1 Pro, slowed to quarter speed so you can see the difference.</sub></p>
+<p align="center"><img src="docs/demo.webp" width="880" alt="Driving through the city in GTA 6. The left half is 30 fps and moves in steps. The right half is Flux at 120 fps and glides."></p>
+<p align="center"><sub>GTA 6 from my Xbox, run through Flux on an M1 Pro. Slowed to half speed so you can see the difference.</sub></p>
 
 I play on an Xbox Series S through a capture card, on my MacBook. A lot of games run at 30 fps, and my MacBook Pro's screen can do 120. Flux fills the gap by making extra frames while you play.
 
@@ -87,7 +87,7 @@ bash build.sh
 
 The motion code is in [MetalInterpolator.swift](Sources/Flux/MetalInterpolator.swift). It uses ideas from [AMD's FSR 3](https://github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK) and [RIFE](https://github.com/hzwer/ECCV2022-RIFE), rewritten for Metal. Flux doesn't collect anything or connect to the internet by itself.
 
-The licence is [GPL-3.0](LICENSE). Flux isn't connected to Veyra, f.lux, Microsoft, Sony, Elgato, AMD or Apple.
+The licence is [GPL-3.0](LICENSE). Flux isn't connected to Veyra, f.lux, Rockstar Games, Microsoft, Sony, Elgato, AMD or Apple.
 
 ## Buy me a coffee
 
