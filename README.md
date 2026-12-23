@@ -7,7 +7,7 @@
 </p>
 <p align="center"><sub>Free. Needs an Apple silicon Mac with macOS 26 or later, and a capture card.</sub></p>
 
-<p align="center"><img src="docs/demo.webp" width="880" alt="Driving through the city in GTA 6. The left half is 30 fps and moves in steps. The right half is Flux at 120 fps and glides."></p>
+<p align="center"><img src="docs/gta-demo.webp" width="880" alt="Driving through the city in GTA 6. The left half is 30 fps and moves in steps. The right half is Flux at 120 fps and glides."></p>
 <p align="center"><sub>GTA 6 from my Xbox, run through Flux on an M1 Pro. Slowed to half speed so you can see the difference.</sub></p>
 
 I play on an Xbox Series S through a capture card, on my MacBook. A lot of games run at 30 fps, and my MacBook Pro's screen can do 120. Flux fills the gap by making extra frames while you play.
